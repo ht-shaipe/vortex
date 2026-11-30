@@ -99,6 +99,17 @@ pub struct ProviderConnection {
     pub last_latency_ms: Option<i64>,
 }
 
+impl ProviderConnection {
+    /// 连接是否测试失败（`test_status` 为 `failed` / `error` / `invalid`）。
+    ///
+    /// 测试失败的连接视为用户已确认不可用：不参与路由候选、
+    /// 不进入 `/v1/models` 聚合与模型目录同步，重新测试通过后自动恢复。
+    /// 未测试（`unknown`）与其他状态不受影响。
+    pub fn is_test_failed(&self) -> bool {
+        matches!(self.test_status.as_str(), "failed" | "error" | "invalid")
+    }
+}
+
 /// 创建提供商连接的请求体。
 ///
 /// 前端提交的连接创建参数，字段大多可选，由后端填充默认值。

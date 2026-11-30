@@ -146,6 +146,30 @@ pub fn batch_reorder(conn: &Connection, orders: &[(String, i64)]) -> rusqlite::R
     Ok(())
 }
 
+/// 批量启用/禁用别名：`ids` 为别名 ID 列表，`is_active` 为目标状态。
+pub fn batch_set_active(
+    conn: &Connection,
+    ids: &[String],
+    is_active: bool,
+) -> rusqlite::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    let placeholders: Vec<String> = (1..=ids.len()).map(|i| format!("?{i}")).collect();
+    let sql = format!(
+        "UPDATE model_aliases SET is_active = ?1, updated_at = ?2 WHERE id IN ({})",
+        placeholders.join(",")
+    );
+    let mut bound: Vec<Box<dyn rusqlite::ToSql>> = vec![
+        Box::new(is_active as i64),
+        Box::new(now.clone()),
+    ];
+    bound.extend(ids.iter().map(|id| Box::new(id.clone()) as Box<dyn rusqlite::ToSql>));
+    conn.execute(&sql, rusqlite::params_from_iter(bound))?;
+    Ok(())
+}
+
 // ── 自动归纳操作 ──
 
 /// 删除所有 source='auto' 的别名（重新归纳前调用）。

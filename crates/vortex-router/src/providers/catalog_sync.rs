@@ -41,6 +41,11 @@ pub async fn refresh_from_connections(
         if conn.provider.starts_with("web-") {
             continue;
         }
+        // 测试失败的连接：模型不进入目录（与路由候选同一可用性语义）
+        if conn.is_test_failed() {
+            log::debug!("连接 {} 测试失败，跳过目录同步", conn.name);
+            continue;
+        }
         let base_url = match conn.provider_specific_data.get("baseUrl") {
             Some(v) => {
                 let s = v.as_str().unwrap_or("").trim_end_matches('/').to_string();

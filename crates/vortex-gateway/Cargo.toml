@@ -44,7 +44,7 @@ uuid = { version = "1", features = ["v4"] }
 # URL
 url = "2"
 # bytes（responses.rs 测试用）
-bytes = "1.12.1"
+bytes = "1.12.2"
 # 配置文件解析（agent_integrations 适配器）
 jsonc-parser = { version = "0.33", features = ["cst", "serde"] }
 toml_edit = { version = "0.25", features = ["serde"] }

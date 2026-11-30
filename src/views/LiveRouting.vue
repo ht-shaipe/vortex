@@ -250,7 +250,7 @@ const activeConns = ref<number | '—'>('—')
 const catalogCount = ref<number | '—'>('—')
 const overview = computed(() => [
   { label: '供应方', value: providersCount.value, hint: '已配置的上游供应方（连接）数量' },
-  { label: '活跃连接', value: activeConns.value, hint: '当前启用的连接数量' },
+  { label: '活跃连接', value: activeConns.value, hint: '当前启用且未测试失败的连接数量' },
   { label: '模型目录', value: catalogCount.value, hint: '模型目录中的模型总数' },
 ])
 
@@ -341,10 +341,14 @@ onMounted(() => {
   // upstreams 异步加载完成后重绘
   listProviders()
     .then((data) => {
+      // 测试失败（failed/error/invalid）的提供方不在实时路由拓扑中显示
+      const isTestFailed = (c: { testStatus?: string }) =>
+        ['failed', 'error', 'invalid'].includes((c.testStatus || '').toLowerCase())
       providersCount.value = data.connections?.length ?? 0
-      activeConns.value = (data.connections ?? []).filter((c) => c.isActive).length
+      // 活跃连接 = 启用且未测试失败（与拓扑展示、路由候选保持同一口径）
+      activeConns.value = (data.connections ?? []).filter((c) => c.isActive && !isTestFailed(c)).length
       upstreams.value = (data.connections ?? [])
-        .filter((c) => c.isActive)
+        .filter((c) => c.isActive && !isTestFailed(c))
         .map((c) => ({
           id: c.id,
           provider: c.provider,

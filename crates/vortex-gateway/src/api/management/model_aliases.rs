@@ -147,3 +147,31 @@ pub struct ReorderItem {
     pub id: String,
     pub sort_order: i64,
 }
+
+/// 批量启用/禁用模型别名。
+/// 请求体: `{ "ids": ["..."], "isActive": true }`
+pub async fn batch_set_active(
+    state: web::Data<std::sync::Arc<AppState>>,
+    body: web::Json<BatchSetActiveRequest>,
+) -> HttpResponse {
+    let BatchSetActiveRequest { ids, is_active } = body.into_inner();
+    let pool = state.db_pool.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let conn = vortex_store::db::core::get_conn(&pool).map_err(|e| e.to_string())?;
+        vortex_store::db::model_aliases::batch_set_active(&conn, &ids, is_active)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => HttpResponse::Ok().json(json!({ "ok": true })),
+        Ok(Err(e)) => HttpResponse::BadRequest().json(json!({ "error": e })),
+        Err(e) => HttpResponse::InternalServerError().json(json!({ "error": e.to_string() })),
+    }
+}
+
+/// 批量启用/禁用请求体。
+#[derive(serde::Deserialize)]
+pub struct BatchSetActiveRequest {
+    pub ids: Vec<String>,
+    pub is_active: bool,
+}

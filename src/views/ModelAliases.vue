@@ -52,7 +52,9 @@
 
     <!-- 模型优先视图：按虚拟模型名分组，目标列表默认折叠 -->
     <div v-else-if="autoRouteStrategy === 'model-first'" class="aliases-list flex flex-col gap-12px" @dragstart.prevent>
-      <div v-for="(a, idx) in aliases" :key="a.id" class="card py-16px px-20px"
+      <!-- 所有目标均不可用（测试失败/禁用）的映射整卡隐藏，保留真实下标（拖拽与升降序仍按原数组操作） -->
+      <template v-for="(a, idx) in aliases" :key="a.id">
+      <div v-if="aliasVisible(a)" class="card group py-16px px-20px"
         :class="{
           'card-dragging': cardDrag && cardDrag.started && cardDrag.fromIdx === idx,
           'drop-before': cardDropIdx !== null && cardDropIdx === idx,
@@ -82,6 +84,14 @@
             <button class="btn sm ghost" :disabled="idx === aliases.length - 1" @click="moveAlias(idx, 1)" title="下移（列表顺序）">
               <el-icon :size="13"><ArrowDown /></el-icon>
             </button>
+            <span class="pin-actions flex items-center gap-4px opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+              <button class="btn sm ghost" :disabled="idx === 0" @click="pinAlias(idx, 'top')" title="置顶（列表顺序）">
+                <el-icon :size="13"><Top /></el-icon>
+              </button>
+              <button class="btn sm ghost" :disabled="idx === aliases.length - 1" @click="pinAlias(idx, 'bottom')" title="置底（列表顺序）">
+                <el-icon :size="13"><Bottom /></el-icon>
+              </button>
+            </span>
             <el-switch :model-value="a.is_active" @change="(v: boolean) => toggleActive(a, v)" />
             <button class="btn sm" @click="openEdit(a)">
               <el-icon :size="13"><Edit /></el-icon> 编辑
@@ -92,7 +102,9 @@
           </div>
         </div>
         <div v-show="aliasExpanded.has(a.id)" class="alias-targets mt-12px">
-          <div v-for="(t, i) in a.targets" :key="i"
+          <!-- 测试失败/已禁用提供方的目标行隐藏，但保留真实下标（拖拽与升降序仍按原数组操作） -->
+          <template v-for="(t, i) in a.targets" :key="i">
+          <div v-if="targetVisible(t)"
             class="target-row flex items-center gap-8px py-4px text-13px cursor-move"
             :data-alias="a.id"
             :class="{
@@ -118,7 +130,12 @@
               </button>
             </span>
           </div>
+          </template>
         </div>
+      </div>
+      </template>
+      <div v-if="hiddenAliasCount > 0" class="text-center text-12px text-ink-4 pt-2px">
+        已隐藏 {{ hiddenAliasCount }} 个映射（所有目标均测试失败或已禁用）
       </div>
     </div>
 
@@ -343,7 +360,7 @@
  */
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Edit, Delete, Loading, Connection, ArrowUp, ArrowDown, ArrowRight, InfoFilled, MagicStick, Guide, Rank, CaretBottom, CaretRight } from '@element-plus/icons-vue'
+import { Plus, Edit, Delete, Loading, Connection, ArrowUp, ArrowDown, ArrowRight, InfoFilled, MagicStick, Guide, Rank, CaretBottom, CaretRight, Top, Bottom } from '@element-plus/icons-vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import ProviderLogo from '@/components/ui/ProviderLogo.vue'
 import { listAliases, createAlias, updateAlias, deleteAlias, autoGenerate, reorderAliases, type ModelAlias, type ModelAliasTarget } from '@/api/modelAliases'
@@ -411,10 +428,44 @@ function apiErrMsg(e: unknown): string {
   return anyErr?.response?.data?.error || anyErr?.message || '未知错误'
 }
 
-/** 别名目标对应的供应商/连接名（去重，连接名优先），用 " · " 连接。 */
+/** 判断连接是否测试失败（failed / error / invalid 均视为失败）。 */
+function isConnFailed(c: ProviderConnection): boolean {
+  return ['failed', 'error', 'invalid'].includes((c.testStatus || '').toLowerCase())
+}
+
+/**
+ * 判断连接是否可参与模型映射展示与选择：
+ * 已禁用（isActive=false）或测试失败的连接，其模型不显示在模型映射中，
+ * 也不可作为新建映射/配置的目标选项（与路由引擎的候选过滤保持同一语义）。
+ */
+function connUsable(c: ProviderConnection): boolean {
+  return c.isActive && !isConnFailed(c)
+}
+
+/** 按目标查其连接；目标未绑定 connection_id 或连接已删除时返回 undefined。 */
+function targetConn(t: { connection_id?: string }): ProviderConnection | undefined {
+  return t.connection_id ? connections.value.find((c) => c.id === t.connection_id) : undefined
+}
+
+/** 目标是否可展示：未绑定连接的目标保持显示，绑定的连接不可用则隐藏。 */
+function targetVisible(t: { connection_id?: string }): boolean {
+  const conn = targetConn(t)
+  return conn ? connUsable(conn) : true
+}
+
+/** 别名整卡是否可展示：所有目标均绑定不可用连接时隐藏整卡；无目标或存在任一可展示目标时保持显示。 */
+function aliasVisible(a: ModelAlias): boolean {
+  return a.targets.length === 0 || a.targets.some((t) => targetVisible(t))
+}
+
+/** 因所有目标不可用而被整卡隐藏的映射数量，用于列表底部提示。 */
+const hiddenAliasCount = computed(() => aliases.value.filter((a) => !aliasVisible(a)).length)
+
+/** 别名目标对应的供应商/连接名（去重，连接名优先），用 " · " 连接；隐藏不可用目标。 */
 function aliasProviderNames(a: ModelAlias): string {
   const seen = new Set<string>()
   for (const t of a.targets) {
+    if (!targetVisible(t)) continue
     seen.add((t.connection_id && connNameMap.value[t.connection_id]) || t.provider)
   }
   return [...seen].join(' · ')
@@ -424,8 +475,10 @@ const providerGroups = computed(() => {
   const map = new Map<string, { name: string; provider: string; connectionId?: string; priority: number; isActive: boolean; entries: ProviderGroupEntry[] }>()
   for (const a of aliases.value) {
     for (const t of a.targets) {
+      // 测试失败或已禁用的提供方：模型不显示在模型映射中
+      if (!targetVisible(t)) continue
       const key = t.connection_id || t.provider
-      const conn = t.connection_id ? connections.value.find((c) => c.id === t.connection_id) : undefined
+      const conn = targetConn(t)
       const name = conn?.name ?? t.provider
       const priority = conn?.priority ?? 0
       const isActive = conn?.isActive ?? true
@@ -453,6 +506,12 @@ const DRAG_THRESHOLD = 5
 /** 卡片上移/下移（按钮）。 */
 function moveAlias(idx: number, dir: number) {
   void persistMoveAlias(idx, idx + dir)
+}
+
+/** 置顶 / 置底（列表顺序）。 */
+function pinAlias(idx: number, where: 'top' | 'bottom') {
+  const to = where === 'top' ? 0 : aliases.value.length - 1
+  void persistMoveAlias(idx, to)
 }
 
 /** 目标行上移/下移（按钮）。 */
@@ -851,7 +910,8 @@ async function loadModelOptions() {
     const nameMap: Record<string, string> = {}
     for (const c of connections.value) {
       nameMap[c.id] = c.name
-      if (!c.isActive) continue
+      // 测试失败或已禁用的连接：模型不进入映射/配置的目标选项
+      if (!connUsable(c)) continue
       for (const m of c.models ?? []) {
         const label = `${c.name} · ${m.name || m.id}`
         opts.push({

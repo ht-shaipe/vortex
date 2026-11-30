@@ -156,11 +156,37 @@ pub fn create_app_state(cfg: AppConfig) -> vortex_store::error::Result<Arc<AppSt
     // 网页版平台 worker：环境变量 VORTEX_WEB_PLATFORMS（逗号分隔）指定
     // 启动即拉起的平台（默认 doubao）；未列出的已知平台在「网页版账号」
     // 页发起授权时按需启动（WebProviderBridge::ensure_platform）
+    //
+    // 连接均不可用（已禁用或测试失败）的网页版平台不自动拉起 worker，
+    // 避免其页面驻留后不断向平台轮询；聊天、测试与授权路径都会经
+    // ensure_platform 按需重启 worker，重新启用且测试通过后自动恢复。
     let web_platforms = std::env::var("VORTEX_WEB_PLATFORMS")
         .unwrap_or_else(|_| "doubao".to_string());
+    let blocked_web_platforms = match db::core::get_conn(&db_pool) {
+        Ok(conn) => match db::providers::list(&conn, &encryption_key) {
+            Ok(conns) => {
+                services::web_provider_service::blocked_web_platforms(&conns)
+            }
+            Err(e) => {
+                log::warn!("[web] 读取连接列表失败，网页版平台按原行为全部自动拉起: {e}");
+                Default::default()
+            }
+        },
+        Err(e) => {
+            log::warn!("[web] 获取数据库连接失败，网页版平台按原行为全部自动拉起: {e}");
+            Default::default()
+        }
+    };
+    if !blocked_web_platforms.is_empty() {
+        log::info!(
+            "[web] 连接均不可用的网页版平台，worker 不自动启动: {:?}",
+            blocked_web_platforms
+        );
+    }
     let web_bridge = Arc::new(services::web_provider_service::WebProviderBridge::new(
         &cfg.data_dir.to_string_lossy(),
         &web_platforms,
+        &blocked_web_platforms,
     ));
 
     Ok(Arc::new(AppState {

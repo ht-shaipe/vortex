@@ -66,8 +66,9 @@ pub async fn list_models(
             // 查询该提供商的连接列表（解密后的凭证在此场景无需使用）
             let connections = db_providers::list_by_provider(&conn, &def.id, &state.encryption_key).unwrap_or_default();
 
-            // 仅聚合活跃连接上配置的模型
-            for c in connections.iter().filter(|c| c.is_active) {
+            // 仅聚合活跃且未测试失败的连接上配置的模型
+            // （测试失败的连接不参与路由，暴露其模型只会让客户端选中后必失败）
+            for c in connections.iter().filter(|c| c.is_active && !c.is_test_failed()) {
                 // 连接配置的模型列表；为空时回退 default_model
                 let ids: Vec<String> = match &c.models {
                     Some(list) if !list.is_empty() => list.iter().map(|m| m.id.clone()).collect(),

@@ -11,7 +11,7 @@
 //! 存储布局：`<data_dir>/web-providers/<platform>/`（cookie 持久化于其中，
 //! 重启自动恢复登录态）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,33 @@ pub fn platform_default_urls() -> HashMap<String, String> {
     .collect()
 }
 
+/// 计算不自动拉起 worker 的网页版平台集合。
+///
+/// 平台存在连接记录且全部不可用（`is_active = 0` 或测试失败）时加入集合：
+/// 其页面驻留会不断向平台轮询（登录态/水印配置等），连接不可用时纯属浪费。
+/// 存在任一可用连接的平台不受影响；无连接记录的平台不在集合内
+/// （无法判断，保持自动拉起的原行为）。
+pub fn blocked_web_platforms(
+    conns: &[vortex_store::db::models::ProviderConnection],
+) -> HashSet<String> {
+    let mut usable: HashMap<String, bool> = HashMap::new();
+    for c in conns {
+        let Some(platform) = c.provider.strip_prefix("web-") else {
+            continue;
+        };
+        if c.is_active && !c.is_test_failed() {
+            usable.insert(platform.to_string(), true);
+        } else {
+            usable.entry(platform.to_string()).or_insert(false);
+        }
+    }
+    usable
+        .into_iter()
+        .filter(|(_, ok)| !*ok)
+        .map(|(p, _)| p)
+        .collect()
+}
+
 /// 网页版平台桥接：worker 集合 + CDP 授权管理。
 pub struct WebProviderBridge {
     /// 平台 → worker 命令通道发送端
@@ -80,10 +107,17 @@ impl WebProviderBridge {
     /// - `data_dir`：vortex 数据目录（web 平台存储根：`{data_dir}/web-providers`）
     /// - `platforms_csv`：逗号分隔的平台名（doubao/chatgpt/claude/deepseek/qianwen/kimi）；
     ///   未列出的已知平台可后续通过 [`Self::ensure_platform`] 按需启动
+    /// - `autostart_blocklist`：不自动拉起 worker 的平台集合（连接均不可用：
+    ///   已禁用或测试失败），避免页面驻留后不断向平台轮询；聊天、测试与
+    ///   授权路径经 [`Self::ensure_platform`] 按需重启，恢复后自动回归
     ///
     /// 除显式列表外，磁盘上已保存登录凭据（cookies.json）的已知平台
     /// 会在启动时自动拉起 worker——重启网关后已授权平台无需手动干预。
-    pub fn new(data_dir: &str, platforms_csv: &str) -> Self {
+    pub fn new(
+        data_dir: &str,
+        platforms_csv: &str,
+        autostart_blocklist: &HashSet<String>,
+    ) -> Self {
         let mut common = CommonCfg::from_env();
         common.storage_base = format!("{}/web-providers", data_dir.trim_end_matches('/'));
         // HTML trace 会往工作目录写文件，网关内默认关闭（可用 DEBUG_HTML=1 强制）
@@ -96,6 +130,12 @@ impl WebProviderBridge {
         for name in platforms_csv.split(',') {
             let name = name.trim().to_lowercase();
             if name.is_empty() {
+                continue;
+            }
+            if autostart_blocklist.contains(&name) {
+                log::info!(
+                    "[web] 平台 {name} 的连接均不可用（已禁用或测试失败），worker 不自动启动；重新启用并测试通过后自动恢复"
+                );
                 continue;
             }
             if spawn_platform(&name, &common, &mut workers) {
@@ -121,6 +161,12 @@ impl WebProviderBridge {
                     continue;
                 }
                 if !entry.path().join("cookies.json").is_file() {
+                    continue;
+                }
+                if autostart_blocklist.contains(&name) {
+                    log::info!(
+                        "[web] 已授权平台 {name} 的连接均不可用（已禁用或测试失败），worker 不自动启动；重新启用并测试通过后自动恢复"
+                    );
                     continue;
                 }
                 if spawn_platform(&name, &common, &mut workers) {
@@ -742,5 +788,82 @@ mod tests {
         let out = login_still_invalid("deepseek", "尚未登录");
         assert!(out.contains("deepseek"));
         assert!(out.contains("重新授权"));
+    }
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+    use vortex_store::db::models::ProviderConnection;
+
+    fn conn(provider: &str, is_active: bool, test_status: &str) -> ProviderConnection {
+        ProviderConnection {
+            id: format!("id-{provider}-{test_status}"),
+            provider: provider.to_string(),
+            auth_type: "web".to_string(),
+            name: format!("{provider} conn"),
+            email: None,
+            priority: 0,
+            is_active,
+            access_token: None,
+            refresh_token: None,
+            expires_at: None,
+            api_key: None,
+            id_token: None,
+            project_id: None,
+            test_status: test_status.to_string(),
+            error_code: None,
+            last_error: None,
+            last_error_at: None,
+            backoff_level: 0,
+            rate_limited_until: None,
+            health_check_interval: 0,
+            consecutive_use_count: 0,
+            rate_limit_protection: false,
+            group_name: None,
+            max_concurrent: None,
+            proxy_enabled: false,
+            display_name: None,
+            default_model: None,
+            models: None,
+            token_type: None,
+            scope: None,
+            last_used_at: None,
+            last_health_check_at: None,
+            last_tested: None,
+            provider_specific_data: serde_json::Value::Null,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_latency_ms: None,
+        }
+    }
+
+    #[test]
+    fn all_unusable_platforms_are_blocked() {
+        let conns = vec![
+            conn("web-qianwen", false, "ok"),
+            conn("web-doubao", true, "error"),
+        ];
+        let blocked = blocked_web_platforms(&conns);
+        assert!(blocked.contains("qianwen"));
+        assert!(blocked.contains("doubao"));
+    }
+
+    #[test]
+    fn platform_with_any_usable_conn_is_not_blocked() {
+        let conns = vec![
+            conn("web-deepseek", true, "error"),
+            conn("web-deepseek", true, "ok"),
+        ];
+        assert!(blocked_web_platforms(&conns).is_empty());
+    }
+
+    #[test]
+    fn untested_and_non_web_conns_do_not_block() {
+        let conns = vec![
+            conn("web-kimi", true, "unknown"),
+            conn("custom-openai", false, "error"),
+        ];
+        assert!(blocked_web_platforms(&conns).is_empty());
     }
 }

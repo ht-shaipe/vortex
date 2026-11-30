@@ -828,7 +828,8 @@ async function modelGroupsFromConnections(): Promise<ModelOptionGroup[]> {
     const groups = new Map<string, ModelOptionGroup>()
 
     for (const c of connections) {
-      if (!c.isActive) continue
+      // 测试失败（failed/error/invalid）或已禁用的连接：模型不进入选择列表
+      if (!c.isActive || ['failed', 'error', 'invalid'].includes((c.testStatus || '').toLowerCase())) continue
       const providerId = c.provider
       if (!providerId) continue
 

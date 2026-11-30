@@ -47,10 +47,14 @@ impl Write for LogWriter {
                     // append 必须带上：保证所有写入始终落在当前 EOF，
                     // 外部（设置页清空）truncate 后继续写不会产生 NUL 稀疏文件
                     .append(true)
-                    .truncate(true)
                     .open(&self.path)
                 {
-                    Ok(nf) => *f = nf,
+                    Ok(nf) => {
+                        // append 模式下 OpenOptions 的 truncate 会被忽略，
+                        // 改用 set_len(0) 显式截断以控制磁盘占用
+                        let _ = nf.set_len(0);
+                        *f = nf;
+                    }
                     // 重开失败：丢弃本条文件写入，保留 stderr 输出
                     Err(_) => return Ok(buf.len()),
                 }

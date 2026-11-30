@@ -68,7 +68,7 @@
 
       <table class="table">
         <colgroup>
-          <col style="width: 96px" />
+          <col style="width: 118px" />
           <col style="width: 240px" />
           <col style="width: 220px" />
           <col style="width: 52px" />
@@ -104,6 +104,20 @@
                 </el-tooltip>
                 <el-tooltip v-if="statusTone(conn) === 'err' && conn.lastError" :content="conn.lastError" placement="top">
                   <el-icon class="err-icon shrink-0 text-err cursor-help" :size="13"><WarningFilled /></el-icon>
+                </el-tooltip>
+                <!-- 快速启停开关：鼠标移入行时浮现，点击切换启用/禁用 -->
+                <el-tooltip :content="conn.isActive ? '快速禁用该提供方' : '快速启用该提供方'" placement="top" :show-after="200">
+                  <button
+                    type="button"
+                    class="quick-toggle shrink-0"
+                    :class="{ busy: isToggling(conn.id) }"
+                    :disabled="isToggling(conn.id)"
+                    :aria-label="conn.isActive ? '快速禁用该提供方' : '快速启用该提供方'"
+                    @click.stop="toggleActive(conn)"
+                  >
+                    <el-icon v-if="isToggling(conn.id)" class="spin" :size="12"><Loading /></el-icon>
+                    <el-icon v-else :size="13"><SwitchButton /></el-icon>
+                  </button>
                 </el-tooltip>
               </div>
             </td>
@@ -469,11 +483,11 @@
  */
 import { computed, onMounted, ref, reactive, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Loading, Plus, Connection, Refresh, WarningFilled, InfoFilled, Delete, CopyDocument } from '@element-plus/icons-vue'
+import { Loading, Plus, Connection, Refresh, WarningFilled, InfoFilled, Delete, CopyDocument, SwitchButton } from '@element-plus/icons-vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import ProviderLogo from '@/components/ui/ProviderLogo.vue'
-import { listProviders, testProvider, type ProviderDef, type ProviderConnection } from '@/api/providers'
+import { listProviders, testProvider, updateProvider, type ProviderDef, type ProviderConnection } from '@/api/providers'
 import { tosReviewApi, type TosReview } from '@/api/tosReview'
 import { rateLimitsApi, type RateLimitCap, type UpsertRateLimitCap } from '@/api/rateLimits'
 import { modelCatalogApi, type CatalogEntry } from '@/api/modelCatalog'
@@ -554,22 +568,43 @@ function tosTip(provider: string): string {
 }
 
 /**
+ * 状态排序权重：失败与禁用排到最后（2），已测健康的按耗时升序参与排名（0），
+ * 未测试或健康但无耗时数据的居中（1），保持原有顺序。
+ */
+function statusRank(conn: ProviderConnection): number {
+  if (!conn.isActive) return 2
+  const s = conn.testStatus?.toLowerCase() ?? ''
+  if (['failed', 'error', 'invalid'].includes(s)) return 2
+  if (['ok', 'healthy', 'success', 'active'].includes(s) && typeof conn.lastLatencyMs === 'number') return 0
+  return 1
+}
+
+/**
  * 按关键字过滤连接：匹配名称、显示名、提供方、分组与模型 ID/别名。
+ * 排序：失败与禁用排到最后；其余健康连接按最近一次测试耗时升序（用时最短在前）；
+ * 同权重内保持后端返回顺序（优先级降序）。稳定排序保证未测试项不乱跳。
  */
 const filtered = computed(() => {
   const k = keyword.value.trim().toLowerCase()
-  if (!k) return connections.value
-  return connections.value.filter((c) => {
-    const parts = [
-      c.name,
-      c.displayName ?? '',
-      c.provider,
-      c.groupName ?? '',
-      c.defaultModel ?? '',
-      c.baseUrl ?? '',
-      ...(c.models ?? []).map((m) => `${m.id} ${m.name ?? ''}`),
-    ]
-    return parts.join(' ').toLowerCase().includes(k)
+  const list = k
+    ? connections.value.filter((c) => {
+        const parts = [
+          c.name,
+          c.displayName ?? '',
+          c.provider,
+          c.groupName ?? '',
+          c.defaultModel ?? '',
+          c.baseUrl ?? '',
+          ...(c.models ?? []).map((m) => `${m.id} ${m.name ?? ''}`),
+        ]
+        return parts.join(' ').toLowerCase().includes(k)
+      })
+    : connections.value
+  return [...list].sort((a, b) => {
+    const diff = statusRank(a) - statusRank(b)
+    if (diff !== 0) return diff
+    if (statusRank(a) === 0) return (a.lastLatencyMs ?? 0) - (b.lastLatencyMs ?? 0)
+    return 0
   })
 })
 
@@ -579,6 +614,39 @@ const filtered = computed(() => {
  */
 function isTesting(id: string): boolean {
   return !!testingMap.value[id]
+}
+
+// 正在切换启停的连接 ID → true
+const togglingMap = ref<Record<string, boolean>>({})
+
+/**
+ * 判断某连接是否正在切换启停状态。
+ * @param id 连接 ID
+ */
+function isToggling(id: string): boolean {
+  return !!togglingMap.value[id]
+}
+
+/**
+ * 状态列悬浮开关：快速启用/禁用连接。
+ *
+ * 就地更新 `isActive`，列表按状态排序自动重排（禁用的沉底）；
+ * 失败时回显错误并保持原状态。
+ * @param conn 目标连接
+ */
+async function toggleActive(conn: ProviderConnection) {
+  if (togglingMap.value[conn.id]) return
+  togglingMap.value[conn.id] = true
+  try {
+    await updateProvider(conn.id, { isActive: !conn.isActive })
+    conn.isActive = !conn.isActive
+    ElMessage.success(conn.isActive ? `已启用 ${conn.name}` : `已禁用 ${conn.name}`)
+  } catch (e: any) {
+    const msg = e?.response?.data?.error || e?.message || '操作失败'
+    ElMessage.error(`切换失败：${msg}`)
+  } finally {
+    togglingMap.value[conn.id] = false
+  }
 }
 
 /**
@@ -1059,6 +1127,27 @@ watch(tab, (t) => {
 }
 .copy-icon:hover { color: var(--accent); }
 .copy-host:hover .copy-icon { opacity: 1; }
+
+/* 状态列快速启停开关：默认隐藏，悬浮行时浮现（避免误触），切换中保持可见 */
+.quick-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-4);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+.quick-toggle:hover { color: var(--accent); background: var(--surface-2); }
+.quick-toggle:disabled { cursor: wait; }
+.quick-toggle.busy,
+tr:hover .quick-toggle { opacity: 1; }
 
 /* 模型目录能力标签 */
 .cap-tag {

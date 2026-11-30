@@ -134,8 +134,8 @@ pub fn list_all_active(conn: &rusqlite::Connection, enc_key: &[u8]) -> Result<Ve
          rate_limit_protection, group_name, max_concurrent, proxy_enabled, \
          display_name, default_model, token_type, scope, last_used_at, \
          last_health_check_at, last_tested, provider_specific_data, \
-         created_at, updated_at, last_latency_ms \
-         FROM provider_connections WHERE is_active = 1 \
+         created_at, updated_at, last_latency_ms, provider_enabled \
+         FROM provider_connections WHERE is_active = 1 AND provider_enabled = 1 \
          ORDER BY priority DESC, name ASC"
     )?;
 

@@ -26,6 +26,10 @@ pub enum ProxyOutput {
     Stream(SseStream),
 }
 
+// 测试失败的连接不参与路由候选（判定见 ProviderConnection::is_test_failed）：
+// 注册表精确匹配、裸模型名匹配、别名/路由配置目标、auto 自动路由、
+// 紧急故障转移与粘性会话一律跳过，直至重新测试通过后自动恢复。
+
 /// 代理引擎
 ///
 /// 核心代理逻辑入口，持有执行器工厂与重试策略，
@@ -155,11 +159,11 @@ impl ProxyEngine {
                     let connection = if let Some(ref cid) = connection_id {
                         db_providers::list_by_provider(&conn, &provider, &state.encryption_key())?
                             .into_iter()
-                            .find(|c| c.id == *cid)
+                            .find(|c| c.id == *cid && !c.is_test_failed())
                     } else {
                         db_providers::list_by_provider(&conn, &provider, &state.encryption_key())?
                             .into_iter()
-                            .next()
+                            .find(|c| !c.is_test_failed())
                     };
                     if let Some(conn_obj) = connection {
                         let result = self
@@ -203,15 +207,16 @@ impl ProxyEngine {
                     log::warn!("别名 '{}' 目标 provider '{}' 未注册，跳过", alias.alias, target.provider);
                     continue;
                 };
-                // 查找连接：优先用 connection_id，否则取该 provider 的第一个活跃连接
+                // 查找连接：优先用 connection_id，否则取该 provider 的第一个活跃连接；
+                // 测试失败的连接跳过（目标不可用，尝试下一个目标）
                 let connection = if let Some(ref cid) = target.connection_id {
                     db_providers::list_by_provider(&conn, &target.provider, &state.encryption_key())?
                         .into_iter()
-                        .find(|c| c.id == *cid)
+                        .find(|c| c.id == *cid && !c.is_test_failed())
                 } else {
                     db_providers::list_by_provider(&conn, &target.provider, &state.encryption_key())?
                         .into_iter()
-                        .next()
+                        .find(|c| !c.is_test_failed())
                 };
                 let Some(conn_obj) = connection else {
                     log::warn!("别名 '{}' 目标 provider '{}' 无活跃连接，跳过", alias.alias, target.provider);
@@ -309,11 +314,11 @@ impl ProxyEngine {
                     let connection = if let Some(ref cid) = target.connection_id {
                         db_providers::list_by_provider(&conn, &target.provider, &state.encryption_key())?
                             .into_iter()
-                            .find(|c| c.id == *cid)
+                            .find(|c| c.id == *cid && !c.is_test_failed())
                     } else {
                         db_providers::list_by_provider(&conn, &target.provider, &state.encryption_key())?
                             .into_iter()
-                            .next()
+                            .find(|c| !c.is_test_failed())
                     };
                     let Some(conn_obj) = connection else {
                         log::warn!("配置 '{}' 目标 provider '{}' 无活跃连接，跳过", profile.name, target.provider);
@@ -430,9 +435,10 @@ impl ProxyEngine {
     /// 路由解析：根据请求模型名找到对应的提供商定义与活跃连接
     ///
     /// 解析策略：
-    /// 1. 优先通过注册表精确匹配模型名
-    /// 2. 匹配失败时回退到配置了默认模型的活跃连接
-    /// 3. 连接选择时感知熔断器状态，优先选择熔断器可用（非 Open 态）的连接，
+    /// 1. 优先通过注册表精确匹配模型名（`provider/model` / 别名前缀格式）
+    /// 2. 裸模型名在所有活跃连接挂载的模型（含 default_model 回退）中精确匹配
+    /// 3. 仍未匹配时回退到配置了默认模型的活跃连接
+    /// 4. 连接选择时感知熔断器状态，优先选择熔断器可用（非 Open 态）的连接，
     ///    避免每次请求都先撞一次已确认故障的连接
     ///
     /// # 参数
@@ -454,7 +460,11 @@ impl ProxyEngine {
     ) -> Result<(crate::providers::types::ProviderDef, Option<vortex_store::db::models::ProviderConnection>, String)> {
         // 优先通过注册表精确匹配
         if let Some((provider_id, def, model)) = registry.resolve_model_provider(&request.model) {
-            let connections = db_providers::list_by_provider(conn, &provider_id, enc_key)?;
+            // 测试失败的连接不参与候选（list_by_provider 已过滤禁用连接）
+            let connections: Vec<_> = db_providers::list_by_provider(conn, &provider_id, enc_key)?
+                .into_iter()
+                .filter(|c| !c.is_test_failed())
+                .collect();
             // 优先选择 models 列表包含该模型的连接，回退到第一个活跃连接
             // 同一组候选内先挑熔断器可用的连接：同时检查连接级与模型级熔断器，
             // 跳过已确认故障的连接/模型组合，全部熔断时仍按原顺序兜底
@@ -477,12 +487,52 @@ impl ProxyEngine {
             return Ok((def.clone(), connection, model));
         }
 
+        // 裸模型名（无提供商前缀）：先在所有活跃连接挂载的模型中精确匹配，
+        // 命中则路由到挂载该模型的连接。避免用户显式指定的模型 ID（如
+        // xing4.1-preview）坠入下方 default_model 兜底，被静默路由到另一
+        // 连接的默认模型——表现为"指定了模型却仍像走 auto 一样乱选"。
+        {
+            let all_active = db_providers::list_all_active(conn, enc_key)?;
+            // (连接, 挂载模型 ID) 候选；list_all_active 已按优先级降序；
+            // 测试失败的连接跳过，避免用户已确认故障的连接继续被路由
+            let candidates: Vec<(vortex_store::db::models::ProviderConnection, String)> = all_active
+                .into_iter()
+                .filter(|c| !c.is_test_failed())
+                .filter_map(|c| {
+                    let ids: Vec<String> = match &c.models {
+                        Some(list) if !list.is_empty() => list.iter().map(|m| m.id.clone()).collect(),
+                        _ => c.default_model.clone().map(|m| vec![m]).unwrap_or_default(),
+                    };
+                    let hit = ids.into_iter().find(|id| id.eq_ignore_ascii_case(&request.model))?;
+                    Some((c, hit))
+                })
+                .collect();
+            // 同组候选内先挑熔断器可用的连接（连接级 + 模型级），全部熔断时按序兜底
+            if let Some((conn_obj, model)) = candidates
+                .iter()
+                .find(|(c, m)| {
+                    resilience.is_available(&format!("{}:{}", c.provider, c.id))
+                        && resilience.is_available(&format!("{}:{}:{}", c.provider, c.id, m))
+                })
+                .or_else(|| candidates.first())
+                && let Some(def) = registry.get(&conn_obj.provider) {
+                    log::debug!(
+                        "模型 '{}' 命中连接 '{}' 挂载的模型 '{}'，直连该连接",
+                        request.model,
+                        conn_obj.name,
+                        model
+                    );
+                    return Ok((def.clone(), Some(conn_obj.clone()), model.clone()));
+                }
+        }
+
         // 模型名无法解析（如 Claude Code 发送的 claude-sonnet-4 等原生模型名）：
         // 回退到配置了默认模型的活跃连接（借鉴 relay-rs 的默认模型回退）
         for def in registry.list() {
             let connections = db_providers::list_by_provider(conn, &def.id, enc_key)?;
             if let Some(c) = connections.iter().find(|c| {
                 c.default_model.as_deref().is_some_and(|m| !m.is_empty())
+                    && !c.is_test_failed()
                     && resilience.is_available(&format!("{}:{}", def.id, c.id))
             }) {
                 let model = c.default_model.clone().unwrap_or_default();
@@ -560,6 +610,8 @@ impl ProxyEngine {
         // 不参与 auto 自动路由；网页版模型仍可通过显式模型名（如 doubao）或模型映射使用
         let all_connections: Vec<_> = db_providers::list_all_active(conn, &state.encryption_key())?
             .into_iter()
+            // 测试失败的连接不参与 auto 自动路由
+            .filter(|c| !c.is_test_failed())
             .filter(|c| {
                 state.provider_registry().get(&c.provider)
                     .map(|def| def.api_format != "web")
@@ -1004,9 +1056,11 @@ impl ProxyEngine {
         let deadline = Instant::now() + std::time::Duration::from_secs(FAILOVER_BUDGET_SECS);
 
         // 收集所有活跃连接的全部模型候选，排除刚失败过的组合；
-        // 排除网页版账号（web 格式）连接，避免慢速网页会话烧光 10 秒转移预算
+        // 排除网页版账号（web 格式）连接，避免慢速网页会话烧光 10 秒转移预算；
+        // 测试失败的连接同样不参与紧急故障转移（用户已确认不可用）
         let all_connections: Vec<_> = db_providers::list_all_active(conn, &state.encryption_key())?
             .into_iter()
+            .filter(|c| !c.is_test_failed())
             .filter(|c| {
                 state.provider_registry().get(&c.provider)
                     .map(|def| def.api_format != "web")
@@ -1708,5 +1762,204 @@ mod auto_exclusion_tests {
     #[test]
     fn empty_aliases_exclude_nothing() {
         assert!(ProxyEngine::auto_excluded_pairs(&[]).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod resolve_route_tests {
+    use super::ProxyEngine;
+    use crate::providers::ProviderRegistry;
+    use crate::routing::resilience::ResilienceManager;
+    use vortex_store::db::models::{CreateProviderRequest, ProviderModel, ProxyRequest};
+    use vortex_store::db::providers as db_providers;
+
+    fn setup_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        vortex_store::db::migration::run_migrations(&conn).unwrap();
+        conn
+    }
+
+    fn create_conn(
+        conn: &rusqlite::Connection,
+        name: &str,
+        priority: i32,
+        default_model: Option<&str>,
+        models: Vec<&str>,
+    ) -> String {
+        let created = db_providers::create(
+            conn,
+            &CreateProviderRequest {
+                provider: "custom-openai".into(),
+                auth_type: Some("apikey".into()),
+                name: name.into(),
+                email: None,
+                api_key: None,
+                access_token: None,
+                refresh_token: None,
+                project_id: None,
+                base_url: Some("https://example.com/v1".into()),
+                priority: Some(priority),
+                group_name: None,
+                max_concurrent: None,
+                default_model: default_model.map(|s| s.into()),
+                models: if models.is_empty() {
+                    None
+                } else {
+                    Some(models.into_iter().map(|id| ProviderModel { id: id.into(), name: None }).collect())
+                },
+                display_name: Some(name.into()),
+                api_protocol: Some("openai".into()),
+                chat_path: None,
+                custom_provider_id: None,
+                provider_specific_data: None,
+            },
+            b"",
+        )
+        .unwrap();
+        created.id
+    }
+
+    fn request_for(model: &str) -> ProxyRequest {
+        ProxyRequest {
+            model: model.into(),
+            messages: serde_json::json!([{"role": "user", "content": "hi"}]),
+            stream: false,
+            temperature: None,
+            max_tokens: None,
+            top_p: None,
+            api_key: None,
+            agent: None,
+            source_format: "openai".into(),
+            extra: serde_json::json!({}),
+            saved_tokens: 0,
+        }
+    }
+
+    fn resolve(
+        conn: &rusqlite::Connection,
+        registry: &ProviderRegistry,
+        resilience: &ResilienceManager,
+        model: &str,
+    ) -> (String, Option<String>, String) {
+        let (def, connection, model) = ProxyEngine::new()
+            .resolve_route(conn, registry, &request_for(model), b"", resilience)
+            .unwrap();
+        (def.id, connection.map(|c| c.name), model)
+    }
+
+    /// 裸模型名命中某连接挂载的模型时，必须路由到该连接，
+    /// 而不是坠入 default_model 兜底被路由到更高优先级连接的默认模型。
+    #[test]
+    fn bare_model_name_routes_to_mounting_connection() {
+        let conn = setup_db();
+        // 高优先级连接（仅有默认模型，未挂载 xing4.1-preview）
+        create_conn(&conn, "Atria-asi", 10, Some("Atria-Dawn-Preview"), vec![]);
+        // 低优先级连接，显式挂载 xing4.1-preview
+        create_conn(&conn, "天翼AI", 0, Some("xing4.1-preview"), vec!["xing4.1-preview"]);
+
+        let registry = ProviderRegistry::new();
+        let resilience = ResilienceManager::new();
+
+        let (provider, connection, model) = resolve(&conn, &registry, &resilience, "xing4.1-preview");
+        assert_eq!(provider, "custom-openai");
+        assert_eq!(connection.as_deref(), Some("天翼AI"));
+        assert_eq!(model, "xing4.1-preview");
+    }
+
+    /// 大小写不敏感：请求 XING4.1-PREVIEW 仍命中挂载的 xing4.1-preview，
+    /// 且发往上游的模型名使用挂载配置的原始大小写。
+    #[test]
+    fn bare_model_match_is_case_insensitive_and_uses_mounted_id() {
+        let conn = setup_db();
+        create_conn(&conn, "Atria-asi", 10, Some("Atria-Dawn-Preview"), vec![]);
+        create_conn(&conn, "天翼AI", 0, Some("xing4.1-preview"), vec!["xing4.1-preview"]);
+
+        let registry = ProviderRegistry::new();
+        let resilience = ResilienceManager::new();
+
+        let (_, connection, model) = resolve(&conn, &registry, &resilience, "XING4.1-PREVIEW");
+        assert_eq!(connection.as_deref(), Some("天翼AI"));
+        assert_eq!(model, "xing4.1-preview");
+    }
+
+    /// 无法解析的原生模型名（如 Claude Code 的 claude-sonnet-4）
+    /// 仍回退到 default_model 兜底，保持既有行为。
+    #[test]
+    fn unresolvable_native_name_still_falls_back_to_default_model() {
+        let conn = setup_db();
+        create_conn(&conn, "Atria-asi", 10, Some("Atria-Dawn-Preview"), vec![]);
+
+        let registry = ProviderRegistry::new();
+        let resilience = ResilienceManager::new();
+
+        let (provider, connection, model) = resolve(&conn, &registry, &resilience, "claude-sonnet-4");
+        assert_eq!(provider, "custom-openai");
+        assert_eq!(connection.as_deref(), Some("Atria-asi"));
+        assert_eq!(model, "Atria-Dawn-Preview");
+    }
+
+    /// 连接仅配置 default_model 未挂载模型列表时，
+    /// 裸模型名与 default_model 相等也应命中该连接。
+    #[test]
+    fn bare_model_matching_default_model_only_connection() {
+        let conn = setup_db();
+        create_conn(&conn, "Atria-asi", 10, Some("Atria-Dawn-Preview"), vec![]);
+        create_conn(&conn, "天翼AI", 0, Some("xing4.1-preview"), vec![]);
+
+        let registry = ProviderRegistry::new();
+        let resilience = ResilienceManager::new();
+
+        let (_, connection, model) = resolve(&conn, &registry, &resilience, "xing4.1-preview");
+        assert_eq!(connection.as_deref(), Some("天翼AI"));
+        assert_eq!(model, "xing4.1-preview");
+    }
+
+    /// 测试失败的连接不参与裸模型名匹配：
+    /// 请求仍命中健康的挂载连接，而非测试失败的高优先级连接。
+    #[test]
+    fn test_failed_connection_is_skipped_in_bare_model_match() {
+        let conn = setup_db();
+        let failed_id = create_conn(&conn, "故障连接", 20, Some("xing4.1-preview"), vec!["xing4.1-preview"]);
+        create_conn(&conn, "健康连接", 10, Some("xing4.1-preview"), vec!["xing4.1-preview"]);
+        db_providers::update_test_status(&conn, &failed_id, "error", Some("connection refused"), None).unwrap();
+
+        let registry = ProviderRegistry::new();
+        let resilience = ResilienceManager::new();
+
+        let (_, connection, model) = resolve(&conn, &registry, &resilience, "xing4.1-preview");
+        assert_eq!(connection.as_deref(), Some("健康连接"));
+        assert_eq!(model, "xing4.1-preview");
+    }
+
+    /// 测试失败的连接不参与 default_model 兜底：
+    /// 原生模型名回退时跳过测试失败的高优先级连接，落到健康的默认模型连接。
+    #[test]
+    fn test_failed_connection_is_skipped_in_default_model_fallback() {
+        let conn = setup_db();
+        let failed_id = create_conn(&conn, "Atria-asi", 10, Some("Atria-Dawn-Preview"), vec![]);
+        create_conn(&conn, "天翼AI", 0, Some("xing4.1-preview"), vec![]);
+        db_providers::update_test_status(&conn, &failed_id, "failed", Some("timeout"), None).unwrap();
+
+        let registry = ProviderRegistry::new();
+        let resilience = ResilienceManager::new();
+
+        let (_, connection, model) = resolve(&conn, &registry, &resilience, "claude-sonnet-4");
+        assert_eq!(connection.as_deref(), Some("天翼AI"));
+        assert_eq!(model, "xing4.1-preview");
+    }
+
+    /// 全部连接测试失败时无法解析路由，返回错误而非继续使用故障连接。
+    #[test]
+    fn all_connections_test_failed_yields_routing_error() {
+        let conn = setup_db();
+        let failed_id = create_conn(&conn, "Atria-asi", 10, Some("Atria-Dawn-Preview"), vec![]);
+        db_providers::update_test_status(&conn, &failed_id, "invalid", Some("bad key"), None).unwrap();
+
+        let registry = ProviderRegistry::new();
+        let resilience = ResilienceManager::new();
+
+        let result = ProxyEngine::new()
+            .resolve_route(&conn, &registry, &request_for("claude-sonnet-4"), b"", &resilience);
+        assert!(result.is_err());
     }
 }
