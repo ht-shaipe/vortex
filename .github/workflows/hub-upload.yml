@@ -24,9 +24,10 @@ name: Hub Upload
 #   不可达或返回前端页面都拒绝发布坏清单），最后传 latest.json（platform 0）。
 #   组间并行是必须的：实测 runner→hub 慢速链路下单文件 10-15min，串行 8 个文件
 #   会撞 job timeout。
-#   总时长受 upload-budget-minutes（默认 120min）deadline 控制：单次尝试的
-#   --max-time 不超过剩余预算、剩余不足时不再发起新尝试，慢链路下按预算快速失败
-#   （服务端幂等，重跑 job 即续传），不再空跑到 job timeout。
+#   总时长受 upload-budget-minutes（默认 240min）deadline 控制：单次尝试的
+#   --max-time 按文件大小自适应（不低于 2400s）、不超过剩余预算，剩余不足时
+#   不再发起新尝试，慢链路下按预算快速失败（服务端幂等，重跑 job 即续传），
+#   不再空跑到 job timeout。
 # .sig / .rpm 不上传（签名文本已嵌入 latest.json）；Windows 更新器直接下载 setup.exe。
 # changelog 自动取 GitHub Release notes；token 缺失时直接报错（服务端 401）。
 #
@@ -84,7 +85,7 @@ on:
         description: '上传阶段总时间预算（分钟）：耗尽后停止重试快速失败；0 = 不设预算仅受 job timeout 约束'
         required: false
         type: number
-        default: 120
+        default: 240
     secrets:
       hub_token:
         description: '上传令牌，以 X-Upload-Token 请求头携带'
@@ -108,7 +109,7 @@ on:
         description: '上传阶段总时间预算（分钟）：耗尽后停止重试快速失败；0 = 不设预算仅受 job timeout 约束'
         required: false
         type: number
-        default: 120
+        default: 240
 
 jobs:
   hub-upload:
@@ -116,12 +117,16 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    # 实测 runner→hub 上传吞吐可低至 ~18KB/s（跨境链路），vortex 单产物 40-116MB：
-    # 18KB/s 下 39MB 需 ~37min，单次尝试上限已放宽到 40min（--max-time 2400），
-    # 上传阶段另有 120min 预算 deadline（upload-budget-minutes 可调）；
+    # 实测 runner→hub 上传吞吐可低至 ~10KB/s（跨境链路），vortex 单产物 22-111MB：
+    # 10KB/s 下 40MB dmg 需 ~68min、111MB AppImage 需 ~3.1h——单次 --max-time
+    # 按文件大小自适应（SIZE/8KB/s 熔断下限 + 5min 余量，下限 2400s），
+    # 上传阶段另有 240min 预算 deadline（upload-budget-minutes 可调，0=不限仅受
+    # job timeout 约束）；
     # 本值必须大于预算，否则预算尚未熔断就被 job timeout 硬杀、错误日志被截断
-    # （v0.1.48 曾以 90min timeout 撞死，预算机制当时未进 tag）
-    timeout-minutes: 180
+    # （v0.1.48 曾以 90min timeout 撞死，预算机制当时未进 tag）。
+    # v0.1.52 教训：--max-time 固定 2400s 时 40MB dmg 在 <17KB/s 链路下永远传不完，
+    # 5 次重试全部烧满上限后预算耗尽，111MB AppImage 更无可能完成。
+    timeout-minutes: 330
     env:
       UPLOAD_URL: ${{ inputs.upload-url }}
       RELEASE_TAG: ${{ inputs.tag }}
@@ -200,7 +205,7 @@ jobs:
           # 慢速链路下单次尝试会烧满 --max-time 40min，不设上限时「5 次重试 × 多组并行」
           # 一路空跑到 job timeout 才失败；deadline 后停止发起新尝试，失败时间可预期。
           # 服务端上传幂等（同记录覆盖、文件覆盖落盘），重跑 job 即续传，不白传已成功的。
-          BUDGET_MIN="${UPLOAD_BUDGET_MIN:-120}"
+          BUDGET_MIN="${UPLOAD_BUDGET_MIN:-240}"
           if [ "$BUDGET_MIN" -gt 0 ] 2>/dev/null; then
             DEADLINE=$(( $(date +%s) + BUDGET_MIN * 60 ))
             echo "上传总预算 ${BUDGET_MIN}min：预算耗尽即停止重试快速失败（重跑续传）"
@@ -250,10 +255,15 @@ jobs:
                 echo "::error::$BASENAME 跳过：其他上传组已发现确定性错误（详见上方日志）"
                 return 1
               fi
-              # 总预算控制：剩余不足 RESERVE 秒不再开始新尝试；单次 --max-time 不超过
-              # 剩余预算，确保「最后一击」也在 deadline 内结束而非再空跑整段 40min；
-              # 2400s：18KB/s 坏链路下 23-39MB 需 21-37min，20min 上限永远传不完
-              MAX_TIME=2400
+              # 总预算控制：剩余不足 RESERVE 秒不再开始新尝试；单次 --max-time 按文件
+              # 大小自适应且不超过剩余预算，确保「最后一击」也在 deadline 内结束；
+              # 以 --speed-limit 8192 的熔断下限估算：低于 8KB/s 的尝试 2min 内被熔断，
+              # 8KB/s 以上必然能在 SIZE/8KB/s 内传完，上限「装得下一次最慢的成功传输」
+              # （v0.1.52 固定 2400s 时 40MB dmg 在 <17KB/s 链路下永远超时）
+              MAX_TIME=$(( $(stat -c%s "$FILE" 2>/dev/null || echo 0) / 8192 + 300 ))
+              if [ "$MAX_TIME" -lt 2400 ]; then
+                MAX_TIME=2400
+              fi
               if [ "$DEADLINE" -gt 0 ]; then
                 REMAINING=$(( DEADLINE - $(date +%s) ))
                 if [ "$REMAINING" -le "$RESERVE" ]; then

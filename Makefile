@@ -16,7 +16,7 @@
 # 环境变量:
 #   SKIP_CHECK=1                    # 跳过构建检查（快速发布）
 #   NO_PUSH=1                       # 不推送到远程（仅本地提交+标签）
-#   BUDGET=60                       # reupload：上传总时间预算（分钟，默认 120，0=不限）
+#   BUDGET=60                       # reupload：上传总时间预算（分钟，默认 240，0=不限）
 
 CURRENT_VERSION := $(shell node -p "require('./package.json').version")
 NEXT_PATCH     := $(shell node -p "const v=require('./package.json').version.split('.');v[2]++;v.join('.')")
@@ -197,7 +197,7 @@ clean:
 #   make reupload                    # 重传最新标签
 #   make reupload VERSION=0.1.48     # 重传指定版本（自动加 v 前缀）
 #   make reupload TAG=v0.1.48        # 重传指定标签（原样使用）
-#   make reupload BUDGET=60          # 指定上传总预算 60min（默认 120，0=不限）
+#   make reupload BUDGET=60          # 指定上传总预算 60min（默认 240，0=不限）
 #   make reupload REF=main           # 指定 dispatch 的 ref（默认当前分支）
 
 REUPLOAD_TAG := $(if $(TAG),$(TAG),$(if $(VERSION),v$(VERSION),$(shell git describe --tags --abbrev=0 2>/dev/null)))

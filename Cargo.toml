@@ -15,6 +15,13 @@ edition = "2024"
 license = "MIT"
 authors = ["Vortex"]
 
+# 发布产物瘦身：strip 符号 + LTO 跨 crate 死代码消除 + 单编译单元
+# 不用 panic="abort"：actix/tokio 依赖 unwind 隔离任务级 panic（网关长驻进程需要）
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
+
 [workspace.dependencies]
 # 中央推送客户端（channel.v1 双向流长连接，kit/channel/server 独立部署服务端；
 # vendor 副本，源实现位于本机 kit 仓库（与 geo-pet 共用），更新时手动同步）
