@@ -167,7 +167,7 @@ impl ProxyEngine {
                     };
                     if let Some(conn_obj) = connection {
                         let result = self
-                            .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &model, start, None)
+                            .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &model, start, None, true)
                             .await;
                         match &result {
                             Ok(_) => {
@@ -240,7 +240,7 @@ impl ProxyEngine {
 
                 log::debug!("别名 '{}' 尝试目标 {}/{} (连接: {})", alias.alias, target.provider, target.model, conn_obj.name);
                 let result = self
-                    .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &target.model, start, None)
+                    .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &target.model, start, None, true)
                     .await;
                 match result {
                     Ok(output) => {
@@ -332,7 +332,7 @@ impl ProxyEngine {
                     }
                     log::debug!("配置 '{}' 尝试目标 {}/{}", profile.name, target.provider, target.model);
                     let result = self
-                        .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &target.model, start, None)
+                        .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &target.model, start, None, true)
                         .await;
                     match result {
                         Ok(output) => {
@@ -369,7 +369,7 @@ impl ProxyEngine {
         let conn_obj = connection.ok_or_else(|| AppError::Provider("No active connection".into()))?;
         // 带重试与熔断的上游执行
         let result = self
-            .handle_single_with_retry(state, client, &conn, &request, &provider_def, &conn_obj, &model, start, None)
+            .handle_single_with_retry(state, client, &conn, &request, &provider_def, &conn_obj, &model, start, None, true)
             .await;
 
         // 失败时记录错误用量
@@ -559,6 +559,8 @@ impl ProxyEngine {
     /// 不再启动新尝试，单次执行以剩余预算为超时上限）。
     /// 失败的模型使用 auto 专用熔断器标记：单次失败即熔断，
     /// 冷静期 600 秒（10 分钟）内直接跳过，冷却后半开探测恢复。
+    /// 例外：仅有一个候选模型时不进冷静期——没有备选可切换，
+    /// 熔断只会挡住唯一的模型，每次请求保持正常重试。
     ///
     /// # 参数
     /// - `state`：应用全局状态
@@ -720,6 +722,15 @@ impl ProxyEngine {
             ));
         }
 
+        // 单模型豁免冷静期：按"可用模型"去重计数（同一模型配多个连接/多把 key
+        // 仍算一个模型），仅当所有可用模型总共只有一个时，失败不进入熔断冷静期
+        // ——没有其他模型可切换，冷静期只会挡住唯一的模型，每次请求保持正常重试。
+        // 多个模型时维持原有行为：失败模型冷静期（auto 专用 600s）内被跳过，
+        // 请求自动切换到其他候选模型。
+        let distinct_models: std::collections::HashSet<&String> =
+            candidates.iter().map(|(_, m)| m).collect();
+        let single_model = distinct_models.len() == 1;
+
         // 终端粘性（轮循式粘合）：同一终端（agent 指纹，如 zcode/codex）的
         // auto 请求优先复用上次成功的模型，保持终端会话连续性。
         // 失败时在粘性模型上重试（STICKY_RETRIES 次），全部失败才回退
@@ -793,7 +804,7 @@ impl ProxyEngine {
                         );
                     }
                     let result = self
-                        .handle_single_with_retry(state, client, conn, request, provider_def, pconn, model.as_str(), start, Some(deadline))
+                        .handle_single_with_retry(state, client, conn, request, provider_def, pconn, model.as_str(), start, Some(deadline), !single_model)
                         .await;
                     match result {
                         Ok(output) => {
@@ -859,7 +870,10 @@ impl ProxyEngine {
                     state.agent_sticky().clear(agent);
                     state.bandit_router().record_failure(&pconn.provider, model.as_str(), Some(&pconn.id));
                     // 粘性重试已消耗完重试额度：单次失败即熔断，10 分钟内直接跳过
-                    state.resilience_manager().record_failure_cfg(&auto_model_breaker, 1, 600);
+                    // （单模型豁免：唯一可用模型不进冷静期，保持下次请求正常重试）
+                    if !single_model {
+                        state.resilience_manager().record_failure_cfg(&auto_model_breaker, 1, 600);
+                    }
                 }
                 break;
             }
@@ -933,7 +947,7 @@ impl ProxyEngine {
                 provider_def.id, model, connection.name, connection.id, connection.priority);
 
             let result = self
-                .handle_single_with_retry(state, client, conn, request, provider_def, connection, model.as_str(), start, Some(deadline))
+                .handle_single_with_retry(state, client, conn, request, provider_def, connection, model.as_str(), start, Some(deadline), !single_model)
                 .await;
 
             match result {
@@ -993,7 +1007,10 @@ impl ProxyEngine {
                         last_circuit = Some(name.clone());
                     } else {
                         // 非熔断错误也记录到 auto 专用熔断器：单次失败即标记，10 分钟内直接跳过
-                        state.resilience_manager().record_failure_cfg(&auto_model_breaker, 1, 600);
+                        // （单模型豁免：唯一可用模型不进冷静期，每次请求保持正常重试）
+                        if !single_model {
+                            state.resilience_manager().record_failure_cfg(&auto_model_breaker, 1, 600);
+                        }
                         last_err = Some(e);
                     }
                 }
@@ -1183,7 +1200,7 @@ impl ProxyEngine {
             let result = self
                 .handle_single_with_retry(
                     state, client, conn, request, provider_def, connection, model.as_str(), start,
-                    Some(deadline),
+                    Some(deadline), true,
                 )
                 .await;
             match result {
@@ -1229,6 +1246,9 @@ impl ProxyEngine {
     /// - `connection`：提供商连接
     /// - `model`：实际模型名
     /// - `start`：请求起始时间
+    /// - `trip_breakers`：失败时是否记录熔断（连接级/模型级）。auto 路由仅有
+    ///   单个候选时传 `false`——没有可切换的备选，进入冷静期只会把唯一的
+    ///   模型挡住，不如每次请求都正常重试；多候选时传 `true` 维持原行为
     ///
     /// # 返回
     /// 成功时返回 `ProxyOutput`，失败时返回 `AppError`
@@ -1245,6 +1265,7 @@ impl ProxyEngine {
         model: &str,
         start: Instant,
         deadline: Option<Instant>,
+        trip_breakers: bool,
     ) -> Result<ProxyOutput> {
         // 记录智能体对该模型的占用（auto 路由据此做跨智能体软避让）
         if let Some(ref agent) = request.agent {
@@ -1475,10 +1496,14 @@ impl ProxyEngine {
                             let retry_after = chrono::Utc::now() + chrono::Duration::seconds(60);
                             let _ = db_providers::increment_backoff(conn, &connection.id, Some(retry_after.to_rfc3339().as_str()));
                         }
-                        state.resilience_manager().record_failure(&breaker_name);
-                        // 模型级熔断：4xx（除 429）通常意味着"该模型不可用"
-                        //（下线 / 无权限 / 不存在），比连接级更快触发快速失败
-                        state.resilience_manager().record_failure_cfg(&model_breaker, 3, 60);
+                        // trip_breakers=false（auto 单候选）时跳过：唯一模型进冷静期
+                        // 只会挡住自己，没有备选可切换，保持每次请求正常重试
+                        if trip_breakers {
+                            state.resilience_manager().record_failure(&breaker_name);
+                            // 模型级熔断：4xx（除 429）通常意味着"该模型不可用"
+                            //（下线 / 无权限 / 不存在），比连接级更快触发快速失败
+                            state.resilience_manager().record_failure_cfg(&model_breaker, 3, 60);
+                        }
                         // bandit 评分记录失败
                         state.bandit_router().record_failure(&def.id, model, Some(&connection.id));
                         // 原样透传上游状态码与响应体，方便下游排查
@@ -1508,8 +1533,11 @@ impl ProxyEngine {
                         connection.id,
                         model
                     );
-                    state.resilience_manager().record_failure(&breaker_name);
-                    state.resilience_manager().record_failure_cfg(&model_breaker, 3, 60);
+                    // trip_breakers=false（auto 单候选）时跳过连接级/模型级熔断记录
+                    if trip_breakers {
+                        state.resilience_manager().record_failure(&breaker_name);
+                        state.resilience_manager().record_failure_cfg(&model_breaker, 3, 60);
+                    }
                     // bandit 评分记录失败
                     state.bandit_router().record_failure(&def.id, model, Some(&connection.id));
                     if attempt >= max_attempts || !self.retry_policy.should_retry(attempt, None) {
