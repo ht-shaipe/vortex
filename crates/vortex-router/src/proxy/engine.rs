@@ -167,7 +167,7 @@ impl ProxyEngine {
                     };
                     if let Some(conn_obj) = connection {
                         let result = self
-                            .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &model, start, None, true)
+                            .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &model, start, None, true, false)
                             .await;
                         match &result {
                             Ok(_) => {
@@ -240,7 +240,7 @@ impl ProxyEngine {
 
                 log::debug!("别名 '{}' 尝试目标 {}/{} (连接: {})", alias.alias, target.provider, target.model, conn_obj.name);
                 let result = self
-                    .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &target.model, start, None, true)
+                    .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &target.model, start, None, true, false)
                     .await;
                 match result {
                     Ok(output) => {
@@ -332,7 +332,7 @@ impl ProxyEngine {
                     }
                     log::debug!("配置 '{}' 尝试目标 {}/{}", profile.name, target.provider, target.model);
                     let result = self
-                        .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &target.model, start, None, true)
+                        .handle_single_with_retry(state, client, &conn, &request, def, &conn_obj, &target.model, start, None, true, false)
                         .await;
                     match result {
                         Ok(output) => {
@@ -367,9 +367,21 @@ impl ProxyEngine {
             self.resolve_route(&conn, &state.provider_registry(), &request, &state.encryption_key(), state.resilience_manager())?;
 
         let conn_obj = connection.ok_or_else(|| AppError::Provider("No active connection".into()))?;
+
+        // 单模型系统：全系统仅此一个可用模型（同名模型挂多把 key 仍算一个）时，
+        // 一次请求失败不直接透传终端——没有备选可切换，放宽重试条件
+        // （除 400 外的错误均重试满 3 次），全部失败才返回错误；
+        // 失败也不记录熔断，熔断只会挡住唯一的模型（与 auto 单候选豁免一致）
+        let single_model = Self::is_single_model_system(
+            &state.provider_registry(),
+            &conn,
+            &state.encryption_key(),
+            &model,
+        );
+
         // 带重试与熔断的上游执行
         let result = self
-            .handle_single_with_retry(state, client, &conn, &request, &provider_def, &conn_obj, &model, start, None, true)
+            .handle_single_with_retry(state, client, &conn, &request, &provider_def, &conn_obj, &model, start, None, !single_model, single_model)
             .await;
 
         // 失败时记录错误用量
@@ -804,7 +816,7 @@ impl ProxyEngine {
                         );
                     }
                     let result = self
-                        .handle_single_with_retry(state, client, conn, request, provider_def, pconn, model.as_str(), start, Some(deadline), !single_model)
+                        .handle_single_with_retry(state, client, conn, request, provider_def, pconn, model.as_str(), start, Some(deadline), !single_model, false)
                         .await;
                     match result {
                         Ok(output) => {
@@ -928,16 +940,22 @@ impl ProxyEngine {
             };
 
             // 连接级熔断器检查
+            // 单模型豁免：唯一候选被熔断跳过等于整体拒绝服务（0 次尝试），
+            // 放行由 handle_single_with_retry 重试；多候选时维持快速失败
             let breaker_name = format!("{}:{}", provider_def.id, connection.id);
-            if !state.resilience_manager().is_available(&breaker_name) {
+            if !single_model
+                && !state.resilience_manager().is_available(&breaker_name)
+            {
                 log::warn!("auto: 连接级熔断器打开，跳过 {}/{}", provider_def.id, connection.name);
                 last_circuit = Some(breaker_name);
                 continue;
             }
 
-            // 模型级熔断器检查（auto 专用，单次失败即熔断，冷静期 600 秒）
+            // 模型级熔断器检查（auto 专用，单次失败即熔断，冷静期 600 秒；单模型豁免同上）
             let auto_model_breaker = format!("auto:{}:{}:{}", provider_def.id, connection.id, model);
-            if !state.resilience_manager().is_available(&auto_model_breaker) {
+            if !single_model
+                && !state.resilience_manager().is_available(&auto_model_breaker)
+            {
                 log::warn!("auto: 模型熔断器打开，跳过 {}/{}/{}", provider_def.id, connection.name, model);
                 last_circuit = Some(auto_model_breaker);
                 continue;
@@ -947,7 +965,7 @@ impl ProxyEngine {
                 provider_def.id, model, connection.name, connection.id, connection.priority);
 
             let result = self
-                .handle_single_with_retry(state, client, conn, request, provider_def, connection, model.as_str(), start, Some(deadline), !single_model)
+                .handle_single_with_retry(state, client, conn, request, provider_def, connection, model.as_str(), start, Some(deadline), !single_model, single_model)
                 .await;
 
             match result {
@@ -1043,6 +1061,56 @@ impl ProxyEngine {
             | AppError::Routing(_) => true,
             _ => false,
         }
+    }
+
+    /// 检测全系统是否仅有一个可用模型
+    ///
+    /// 遍历所有活跃连接（排除测试失败与网页版连接——网页会话有副作用、
+    /// 响应慢，不作为可切换备选计数），按模型名去重统计可用模型；
+    /// 同名模型挂多个连接（多把 key）仍算一个模型。
+    /// 仅当恰好一个可用模型且与本次请求解析到的模型一致时返回 `true`，
+    /// 此时失败没有备选可切换，调用方应放宽重试条件再返回错误。
+    fn is_single_model_system(
+        registry: &ProviderRegistry,
+        conn: &rusqlite::Connection,
+        enc_key: &[u8],
+        model: &str,
+    ) -> bool {
+        let Ok(all_active) = db_providers::list_all_active(conn, enc_key) else {
+            return false;
+        };
+        let mut models: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for c in all_active {
+            // 测试失败的连接不可用，其挂载模型不参与计数
+            if c.is_test_failed() {
+                continue;
+            }
+            // 网页版连接不作为可切换备选（与 auto 路由排除口径一致）
+            if registry
+                .get(&c.provider)
+                .map(|def| def.api_format == "web")
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            match &c.models {
+                Some(list) if !list.is_empty() => {
+                    for m in list {
+                        models.insert(m.id.clone());
+                    }
+                }
+                _ => {
+                    if let Some(m) = &c.default_model {
+                        models.insert(m.clone());
+                    }
+                }
+            }
+        }
+        models.len() == 1
+            && models
+                .iter()
+                .next()
+                .is_some_and(|m| m.eq_ignore_ascii_case(model))
     }
 
     /// 显式模型失败后的紧急故障转移：在时间预算内自动寻找其他可用模型
@@ -1200,7 +1268,7 @@ impl ProxyEngine {
             let result = self
                 .handle_single_with_retry(
                     state, client, conn, request, provider_def, connection, model.as_str(), start,
-                    Some(deadline), true,
+                    Some(deadline), true, false,
                 )
                 .await;
             match result {
@@ -1249,6 +1317,13 @@ impl ProxyEngine {
     /// - `trip_breakers`：失败时是否记录熔断（连接级/模型级）。auto 路由仅有
     ///   单个候选时传 `false`——没有可切换的备选，进入冷静期只会把唯一的
     ///   模型挡住，不如每次请求都正常重试；多候选时传 `true` 维持原行为
+    /// - `retry_all_errors`：单模型系统使用——全系统仅此一个可用模型、没有
+    ///   备选可切换时，除 400（请求参数错误，重试必然同样失败）外的上游
+    ///   错误一律按重试策略重试（常规模式仅重试 5xx/429/网络错误），
+    ///   3 次尝试都失败才把错误交还调用方，不把一次失败直接透传终端；
+    ///   同时跳过已打开的连接级/模型级熔断器拦截——没有备选时熔断只会
+    ///   把唯一的模型挡成整体拒绝服务（粘性会话/别名等路径仍会触发熔断，
+    ///   此处不豁免则单模型重试会被 CircuitOpen 快速失败架空）
     ///
     /// # 返回
     /// 成功时返回 `ProxyOutput`，失败时返回 `AppError`
@@ -1266,6 +1341,7 @@ impl ProxyEngine {
         start: Instant,
         deadline: Option<Instant>,
         trip_breakers: bool,
+        retry_all_errors: bool,
     ) -> Result<ProxyOutput> {
         // 记录智能体对该模型的占用（auto 路由据此做跨智能体软避让）
         if let Some(ref agent) = request.agent {
@@ -1303,12 +1379,18 @@ impl ProxyEngine {
                 break;
             }
             // 连接级熔断器打开时跳过执行（快速失败）
-            if !state.resilience_manager().is_available(&breaker_name) {
+            // 单模型模式（retry_all_errors）例外：没有备选可切换，熔断只会
+            // 把唯一的模型挡成整体拒绝服务，放行真实请求保持正常重试
+            if !retry_all_errors
+                && !state.resilience_manager().is_available(&breaker_name)
+            {
                 last_err = Some(AppError::CircuitOpen(breaker_name.clone()));
                 break;
             }
-            // 模型级熔断器打开时同样快速失败
-            if !state.resilience_manager().is_available(&model_breaker) {
+            // 模型级熔断器打开时同样快速失败（单模型例外同上）
+            if !retry_all_errors
+                && !state.resilience_manager().is_available(&model_breaker)
+            {
                 log::warn!(
                     "模型级熔断器打开，快速失败：{} (冷却后自动探测)",
                     model_breaker
@@ -1490,7 +1572,15 @@ impl ProxyEngine {
                         max_attempts + 1,
                         body.chars().take(500).collect::<String>()
                     );
-                    if attempt >= max_attempts || !self.retry_policy.should_retry(attempt, Some(status_code)) {
+                    // 单模型模式（retry_all_errors）：没有备选模型可切换，
+                    // 除 400（请求参数错误，重试必然同样失败）外一律重试，
+                    // 3 次尝试都失败才把错误交给紧急故障转移/终端
+                    let retryable = if retry_all_errors {
+                        status_code != 400
+                    } else {
+                        self.retry_policy.should_retry(attempt, Some(status_code))
+                    };
+                    if attempt >= max_attempts || !retryable {
                         // 不可重试：429 时增加退避时间，记录熔断失败
                         if status_code == 429 {
                             let retry_after = chrono::Utc::now() + chrono::Duration::seconds(60);
@@ -1989,5 +2079,63 @@ mod resolve_route_tests {
         let result = ProxyEngine::new()
             .resolve_route(&conn, &registry, &request_for("claude-sonnet-4"), b"", &resilience);
         assert!(result.is_err());
+    }
+
+    /// 单模型检测：全系统仅一个可用模型且与请求模型一致时返回 true。
+    #[test]
+    fn single_model_system_detected() {
+        let conn = setup_db();
+        create_conn(&conn, "唯一连接", 10, Some("xing4.1-preview"), vec!["xing4.1-preview"]);
+        let registry = ProviderRegistry::new();
+
+        assert!(ProxyEngine::is_single_model_system(&registry, &conn, b"", "xing4.1-preview"));
+        // 请求模型与唯一可用模型不一致：保持常规行为
+        assert!(!ProxyEngine::is_single_model_system(&registry, &conn, b"", "other-model"));
+    }
+
+    /// 多个可用模型（无论是否同连接）不视为单模型系统。
+    #[test]
+    fn multiple_models_are_not_single_model_system() {
+        let conn = setup_db();
+        create_conn(&conn, "A", 10, None, vec!["m1", "m2"]);
+        create_conn(&conn, "B", 5, None, vec!["m3"]);
+        let registry = ProviderRegistry::new();
+
+        assert!(!ProxyEngine::is_single_model_system(&registry, &conn, b"", "m1"));
+    }
+
+    /// 同名模型挂多个连接（多把 key）仍算一个模型。
+    #[test]
+    fn same_model_on_multiple_connections_counts_once() {
+        let conn = setup_db();
+        create_conn(&conn, "A", 10, None, vec!["m1"]);
+        create_conn(&conn, "B", 5, None, vec!["m1"]);
+        let registry = ProviderRegistry::new();
+
+        assert!(ProxyEngine::is_single_model_system(&registry, &conn, b"", "m1"));
+    }
+
+    /// 仅配置 default_model 未挂载模型列表的连接同样计入可用模型。
+    #[test]
+    fn default_only_connection_counts_as_single_model() {
+        let conn = setup_db();
+        create_conn(&conn, "Atria-asi", 10, Some("Atria-Dawn-Preview"), vec![]);
+        let registry = ProviderRegistry::new();
+
+        assert!(ProxyEngine::is_single_model_system(&registry, &conn, b"", "Atria-Dawn-Preview"));
+    }
+
+    /// 测试失败连接的模型不可用，不计入可用模型数。
+    #[test]
+    fn test_failed_connection_excluded_from_single_model_detection() {
+        let conn = setup_db();
+        let failed_id = create_conn(&conn, "故障连接", 10, None, vec!["m1"]);
+        create_conn(&conn, "健康连接", 5, None, vec!["m2"]);
+        db_providers::update_test_status(&conn, &failed_id, "error", Some("connection refused"), None).unwrap();
+        let registry = ProviderRegistry::new();
+
+        // 排除故障连接的 m1 后仅剩 m2：单模型
+        assert!(ProxyEngine::is_single_model_system(&registry, &conn, b"", "m2"));
+        assert!(!ProxyEngine::is_single_model_system(&registry, &conn, b"", "m1"));
     }
 }

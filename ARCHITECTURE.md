@@ -144,7 +144,9 @@ pub trait EngineContext: Send + Sync {
 - `handle_request()` — 入口，协调整个流程
 - `resolve_route()` — 路由解析：解析 `provider/model` 格式，定位提供商定义与连接
 - `handle_auto_route()` — `auto` 模型路由：按连接优先级与 bandit 历史成功率排序所有候选（粘性会话优先复用上次成功模型，占用追踪软避让），单个失败自动切换下一个直到成功；失败模型经 auto 专用熔断器（`auto:{provider}:{connection}:{model}`，阈值 1、冷静期 600 秒）标记，10 分钟内直接跳过；排除网页版账号（web 格式）连接；整体时间预算自请求开始 15 秒，剩余不足一次尝试保底时间（2 秒）时不再启动新候选
-- `handle_single_with_retry()` — 单一提供商请求，带重试和熔断器；`deadline` 存在时（auto 路由 15s / 紧急故障转移 10s）单次上游执行以剩余预算为超时上限，防止首字节 60s 超时拖垮整体预算
+- `is_single_model_system()` — 单模型检测：全系统（排除测试失败与网页版连接）按模型名去重仅一个可用模型且与请求模型一致时返回 true，触发单模型重试模式
+- `handle_single_with_retry()` — 单一提供商请求，带重试和熔断器；`deadline` 存在时（auto 路由 15s / 紧急故障转移 10s）单次上游执行以剩余预算为超时上限，防止首字节 60s 超时拖垮整体预算；单模型模式（无可切换备选）下放宽重试条件并豁免熔断拦截（见下文重试策略）
+- `handle_emergency_failover()` — 显式模型失败后的紧急故障转移：10 秒预算内后台遍历其余候选（排除网页版与测试失败连接），成功直接返回结果；失败则由调用方返回原始错误
 - `extract_usage_from_response()` — 从响应中提取 token 用量（支持 openai/anthropic/gemini 格式）
 
 ### 3. 执行器 (`proxy/executor.rs`)
@@ -202,6 +204,7 @@ pub trait EngineContext: Send + Sync {
 - 基础延迟: 500ms
 - 退避策略: 指数退避 (`500ms * 2^attempt`，上限 30s)
 - 重试条件: HTTP 5xx 或 429 状态码
+- **单模型模式例外**：全系统仅一个可用模型（`is_single_model_system()` 检测为 true，显式模型与 auto 路由均适用）时，一次失败不直接透传终端——除 400（请求参数错误，重试必然同样失败）外的上游错误一律重试满 3 次才返回错误；失败不记录连接级/模型级熔断，已打开的熔断器也不再拦截重试（没有备选可切换时，熔断只会把唯一的模型挡成整体拒绝服务）。网页版（web 格式）连接因会话副作用仍只尝试一次。
 
 ### 6. 提供商注册表 (`providers/registry.rs`)
 
