@@ -7,4 +7,5 @@ pub mod codex;
 pub mod detect_only;
 pub mod dsh;
 pub mod opencode;
+pub mod qoder;
 pub mod qwen_code;

@@ -37,7 +37,12 @@
         <tbody>
           <tr v-for="(r, i) in records" :key="i">
             <td class="num">{{ fmtTime(r.time) }}</td>
-            <td><StatusBadge :tone="statusTone(r.status)" :label="statusLabel(r.status)" /></td>
+            <td>
+              <el-tooltip v-if="r.errorCode" :content="r.errorCode" placement="top" :show-after="150">
+                <StatusBadge :tone="statusTone(r.status)" :label="statusLabel(r.status)" />
+              </el-tooltip>
+              <StatusBadge v-else :tone="statusTone(r.status)" :label="statusLabel(r.status)" />
+            </td>
             <td class="mono">{{ r.provider || '—' }}</td>
             <td class="mono">{{ r.model || '—' }}</td>
             <td>{{ agentLabel(r.agent) }}</td>
@@ -81,6 +86,8 @@ interface Row {
   provider?: string
   model?: string
   agent?: string
+  /** 失败原因（后端 error_code，含上游错误详情） */
+  errorCode?: string
   tokensInput?: number
   tokensOutput?: number
   latencyMs?: number
@@ -172,6 +179,7 @@ const agentNames: Record<string, string> = {
   zcode: 'ZCode',
   gemini_cli: 'Gemini CLI',
   cursor_agent: 'Cursor',
+  qoder: 'Qoder',
   vortex_chat: '内置聊天',
 }
 function agentLabel(agent?: string): string {
@@ -196,6 +204,7 @@ async function load() {
       provider: o.provider as string | undefined,
       model: o.model as string | undefined,
       agent: o.agent as string | undefined,
+      errorCode: o.error_code as string | undefined,
       tokensInput: (o.tokens_input ?? o.input_tokens) as number | undefined,
       tokensOutput: (o.tokens_output ?? o.output_tokens) as number | undefined,
       latencyMs: o.latency_ms as number | undefined,

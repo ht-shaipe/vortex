@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::agent_integrations::{
+use crate::agent_integrations::{ DetectContext,
     AgentAdapter, AgentKind, ConfigPreview, ConfigResult, DetectedAgent,
     FileChange, FileOperation, RestoreResult, VortexConfigStatus, VortexGatewayConfig,
 };
@@ -25,7 +25,7 @@ impl QwenCodeAdapter {
 
     /// 获取 Qwen Code 配置目录
     fn get_qwen_home(home: &Path) -> PathBuf {
-        detect::resolve_agent_home("QWEN_HOME", ".qwen").unwrap_or_else(|| home.join(".qwen"))
+        detect::resolve_agent_home("QWEN_HOME", home, ".qwen")
     }
 
     /// 检查 Vortex 提供方是否已配置
@@ -91,7 +91,8 @@ impl AgentAdapter for QwenCodeAdapter {
         AgentKind::QwenCode
     }
 
-    fn detect(&self, home: &Path) -> Result<DetectedAgent, String> {
+    fn detect(&self, ctx: &DetectContext) -> Result<DetectedAgent, String> {
+        let home = &ctx.home;
         // 检测 qwen-code 可执行文件
         let install_path = detect::find_in_path("qwen-code");
         let installed = install_path.is_some();

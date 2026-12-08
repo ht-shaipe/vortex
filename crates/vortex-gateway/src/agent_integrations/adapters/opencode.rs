@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::agent_integrations::{
+use crate::agent_integrations::{ DetectContext,
     AgentAdapter, AgentKind, ConfigPreview, ConfigResult, DetectedAgent,
     FileChange, FileOperation, RestoreResult, VortexConfigStatus, VortexGatewayConfig,
 };
@@ -23,10 +23,79 @@ impl OpenCodeAdapter {
         Self
     }
 
+    /// 解析 opencode 配置文件路径
+    ///
+    /// OpenCode 支持 `opencode.json` 与 `opencode.jsonc` 两种文件：
+    /// 优先返回已存在的配置，均不存在时默认 `opencode.json`。
+    fn config_file(opencode_home: &Path) -> PathBuf {
+        let json = opencode_home.join("opencode.json");
+        if json.exists() {
+            return json;
+        }
+        let jsonc = opencode_home.join("opencode.jsonc");
+        if jsonc.exists() {
+            return jsonc;
+        }
+        json
+    }
+
+    /// 剥离 JSONC 行/块注释（字符串感知，避免误伤 "https://" 等字面量）。
+    /// 换行保留在原位，便于解析错误的行号定位。
+    fn strip_jsonc_comments(content: &str) -> String {
+        let mut out = String::with_capacity(content.len());
+        let mut chars = content.chars().peekable();
+        let mut in_string = false;
+        while let Some(c) = chars.next() {
+            if in_string {
+                out.push(c);
+                if c == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        out.push(next);
+                        chars.next();
+                    }
+                } else if c == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match c {
+                '"' => {
+                    in_string = true;
+                    out.push(c);
+                }
+                '/' => match chars.peek() {
+                    Some('/') => {
+                        for nc in chars.by_ref() {
+                            if nc == '\n' {
+                                out.push('\n');
+                                break;
+                            }
+                        }
+                    }
+                    Some('*') => {
+                        chars.next();
+                        let mut prev = '\0';
+                        for nc in chars.by_ref() {
+                            if nc == '\n' {
+                                out.push('\n');
+                            }
+                            if prev == '*' && nc == '/' {
+                                break;
+                            }
+                            prev = nc;
+                        }
+                    }
+                    _ => out.push(c),
+                },
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
     /// 获取 OpenCode 配置目录
     fn get_opencode_home(home: &Path) -> PathBuf {
-        detect::resolve_agent_home("OPENCODE_HOME", ".config/opencode")
-            .unwrap_or_else(|| home.join(".config/opencode"))
+        detect::resolve_agent_home("OPENCODE_HOME", home, ".config/opencode")
     }
 
     /// 检查 Vortex 提供方是否已配置
@@ -38,7 +107,8 @@ impl OpenCodeAdapter {
         let content = std::fs::read_to_string(settings_path)
             .map_err(|e| format!("读取设置文件失败: {}", e))?;
 
-        let json: Value = serde_json::from_str(&content)
+        // opencode.jsonc 允许携带注释，先剥离再解析
+        let json: Value = serde_json::from_str(&Self::strip_jsonc_comments(&content))
             .map_err(|e| format!("解析 JSON 失败: {}", e))?;
 
         // 检查 providers 对象中是否有 vortex
@@ -81,7 +151,8 @@ impl AgentAdapter for OpenCodeAdapter {
         AgentKind::OpenCode
     }
 
-    fn detect(&self, home: &Path) -> Result<DetectedAgent, String> {
+    fn detect(&self, ctx: &DetectContext) -> Result<DetectedAgent, String> {
+        let home = &ctx.home;
         // 检测 opencode 可执行文件
         let install_path = detect::find_in_path("opencode");
         let installed = install_path.is_some();
@@ -93,7 +164,7 @@ impl AgentAdapter for OpenCodeAdapter {
 
         // 检查配置文件
         let opencode_home = Self::get_opencode_home(home);
-        let settings_path = opencode_home.join("opencode.json");
+        let settings_path = Self::config_file(&opencode_home);
         let config_exists = settings_path.exists();
 
         // 检查 Vortex 配置状态
@@ -126,7 +197,7 @@ impl AgentAdapter for OpenCodeAdapter {
         _config: &VortexGatewayConfig,
     ) -> Result<ConfigPreview, String> {
         let opencode_home = Self::get_opencode_home(home);
-        let settings_path = opencode_home.join("opencode.json");
+        let settings_path = Self::config_file(&opencode_home);
 
         let mut files_to_modify = Vec::new();
         let mut warnings = Vec::new();
@@ -164,7 +235,7 @@ impl AgentAdapter for OpenCodeAdapter {
         backup_dir: &Path,
     ) -> Result<ConfigResult, String> {
         let opencode_home = Self::get_opencode_home(home);
-        let settings_path = opencode_home.join("opencode.json");
+        let settings_path = Self::config_file(&opencode_home);
 
         // 确保 OpenCode 目录存在
         std::fs::create_dir_all(&opencode_home)
@@ -186,7 +257,7 @@ impl AgentAdapter for OpenCodeAdapter {
         let mut settings: Value = if settings_path.exists() {
             let content = std::fs::read_to_string(&settings_path)
                 .map_err(|e| format!("读取现有设置失败: {}", e))?;
-            serde_json::from_str(&content)
+            serde_json::from_str(&Self::strip_jsonc_comments(&content))
                 .map_err(|e| format!("解析 JSON 失败: {}", e))?
         } else {
             serde_json::json!({})
@@ -251,5 +322,85 @@ impl AgentAdapter for OpenCodeAdapter {
             success: true,
             error: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_strip_jsonc_comments() {
+        // 行注释、块注释被剥离；字符串内的 "//"（URL）保留
+        let src = r#"{
+  // 行注释
+  "url": "https://loc.htui.cc:10169/v1",
+  /* 块
+     注释 */
+  "name": "vortex"
+}
+"#;
+        let stripped = OpenCodeAdapter::strip_jsonc_comments(src);
+        assert!(!stripped.contains("行注释"));
+        assert!(!stripped.contains("块\n     注释"));
+        assert!(stripped.contains("\"https://loc.htui.cc:10169/v1\""));
+        assert!(stripped.contains("\"name\": \"vortex\""));
+        // 剥离后仍是合法 JSON
+        let v: Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(v["url"], "https://loc.htui.cc:10169/v1");
+    }
+
+    #[test]
+    fn test_strip_jsonc_preserves_newlines() {
+        let src = "{\n// c1\n\"a\": 1 /* c2 */\n}\n";
+        let stripped = OpenCodeAdapter::strip_jsonc_comments(src);
+        assert_eq!(stripped.matches('\n').count(), src.matches('\n').count());
+        let v: Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(v["a"], 1);
+    }
+
+    #[test]
+    fn test_check_vortex_configured_jsonc_with_comments() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("opencode.jsonc");
+        std::fs::write(
+            &path,
+            r#"{
+  // OpenCode 配置
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "vortex": { "npm": "@vortex-ai/opencode-provider" }
+  }
+}"#,
+        )
+        .unwrap();
+        assert!(OpenCodeAdapter::check_vortex_configured(&path).unwrap());
+
+        // 无 vortex 提供方
+        let path2 = dir.path().join("opencode2.jsonc");
+        std::fs::write(
+            &path2,
+            r#"{
+  // 只有 schema
+  "$schema": "https://opencode.ai/config.json"
+}"#,
+        )
+        .unwrap();
+        assert!(!OpenCodeAdapter::check_vortex_configured(&path2).unwrap());
+    }
+
+    #[test]
+    fn test_config_file_prefers_existing_jsonc() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // 均不存在 → 默认 opencode.json
+        assert!(OpenCodeAdapter::config_file(dir.path()).ends_with("opencode.json"));
+        // 仅 jsonc 存在 → 选中 jsonc
+        let jsonc = dir.path().join("opencode.jsonc");
+        std::fs::write(&jsonc, "{}\n").unwrap();
+        assert!(OpenCodeAdapter::config_file(dir.path()).ends_with("opencode.jsonc"));
+        // json 也存在 → 优先 json
+        let json = dir.path().join("opencode.json");
+        std::fs::write(&json, "{}\n").unwrap();
+        assert!(OpenCodeAdapter::config_file(dir.path()).ends_with("opencode.json"));
     }
 }

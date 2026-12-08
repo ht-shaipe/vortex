@@ -25,13 +25,17 @@ pub async fn health_check(state: web::Data<Arc<AppState>>) -> HttpResponse {
         "status": if db_ok { "ok" } else { "degraded" },
         "version": env!("CARGO_PKG_VERSION"),
         "database": if db_ok { "ok" } else { "error" },
-        // 端口信息：https_port 为 null 表示未启用 HTTPS
+        // 端口信息：https_port 为 null 表示未启用 HTTPS；
+        // https_domain 为外部证书对应的接入域名（null 表示自签模式，展示用 localhost）
         "http_port": state.config.port,
         "https_port": if state.config.tls_enabled {
             serde_json::Value::from(state.config.tls_https_port)
         } else {
             serde_json::Value::Null
         },
+        "https_domain": state.config.tls_domain.as_ref().map_or(serde_json::Value::Null, |d| {
+            serde_json::Value::from(d.as_str())
+        }),
     }))
 }
 

@@ -40,14 +40,6 @@
             </div>
             <el-input-number v-model="form.proxy_port" :min="1024" :max="65535" :step="1" controls-position="right" style="width: 140px" @change="saveField('proxy_port', form.proxy_port)" />
           </div>
-          <!-- HTTPS（TLS）：持久化设置，重启应用后生效（仅桌面端） -->
-          <div v-if="runtime.kind === 'desktop'" class="setting-row">
-            <div>
-              <div class="setting-label">HTTPS 访问</div>
-              <div class="setting-desc">保留 HTTP 的同时，在 https://127.0.0.1:{端口+1} 另开 HTTPS 服务（自动生成本地证书），重启应用后生效</div>
-            </div>
-            <el-switch v-model="form.tls_enabled" @change="onTlsChange" />
-          </div>
           <!-- 开机自启 -->
           <div class="setting-row">
             <div>
@@ -90,6 +82,101 @@
               <button v-for="lv in compLevels" :key="lv.id" class="radio-option" :class="{ active: form.compression_level === lv.id }" @click="form.compression_level = lv.id; saveField('compressionLevel', lv.id)">{{ lv.label }}</button>
             </div>
           </div>
+        </div>
+      </div>
+
+      <!-- HTTPS 与证书：TLS 开关、自定义证书上传（存应用数据目录）、接入域名绑定检测 -->
+      <div v-else-if="active === 'https'" class="card section mb-[var(--gap-lg)]">
+        <div class="card-head">
+          <div><div class="card-title">HTTPS 与证书</div><div class="card-sub">本地 HTTPS 服务与自定义证书配置</div></div>
+        </div>
+        <div class="card-body">
+          <!-- HTTPS 访问开关（仅桌面端） -->
+          <div v-if="runtime.kind === 'desktop'" class="setting-row">
+            <div>
+              <div class="setting-label">HTTPS 访问</div>
+              <div class="setting-desc">保留 HTTP 的同时，在 https://127.0.0.1:{端口+1} 另开 HTTPS 服务，重启应用后生效</div>
+            </div>
+            <el-switch v-model="form.tls_enabled" @change="onTlsChange" />
+          </div>
+
+          <!-- 证书来源：本地生成 / 自己域名的证书 -->
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">证书来源</div>
+              <div class="setting-desc">本地生成的证书开箱即用；自己域名的证书（Let's Encrypt 等公共 CA 签发）客户端无需任何信任配置</div>
+            </div>
+            <el-radio-group :model-value="certMode" @change="(v: string) => onCertModeChange(v as 'auto' | 'custom')">
+              <el-radio-button value="auto">本地生成</el-radio-button>
+              <el-radio-button value="custom">自己域名的证书</el-radio-button>
+            </el-radio-group>
+          </div>
+
+          <!-- 本地生成模式说明 -->
+          <div v-if="certMode === 'auto'" class="mt-2px mb-4px rounded-md border border-solid border-line bg-surface-2 px-12px py-10px text-12px text-ink-3 leading-[1.7]">
+            使用本地生成的 Vortex Local CA（10 年有效）签发服务器证书，持久保存在应用数据目录并自动安装到系统钥匙串，浏览器与系统应用可直接信任；Node.js / Electron 客户端需按接入指南设置 <span class="font-mono">NODE_EXTRA_CA_CERTS</span> 指向 CA 证书。
+          </div>
+
+          <template v-else>
+            <!-- 证书接入域名 + 本地绑定检测 -->
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">证书接入域名</div>
+                <div class="setting-desc">证书对应的域名（如 loc.htui.cc，需指向 127.0.0.1），接入信息将展示 https://域名:端口 供客户端使用；保存后自动检测本地绑定</div>
+              </div>
+              <div class="flex items-center gap-8px">
+                <el-input v-model="form.tls_domain" placeholder="如 loc.htui.cc" style="width: 220px" @blur="onDomainSave" />
+                <button class="btn" :disabled="domainChecking" @click="runDomainCheck">{{ domainChecking ? '检测中…' : '检测绑定' }}</button>
+              </div>
+            </div>
+            <!-- 域名绑定检测结果 -->
+            <div v-if="domainCheck" class="mt-2px mb-12px rounded-md border border-solid px-12px py-10px text-12px text-ink-2 leading-[1.7]" :class="domainCheck.ok ? 'border-ok bg-ok-bg' : 'border-warn bg-warn-bg'">
+              <template v-if="domainCheck.ok">
+                <strong>域名已绑定本机</strong>：{{ domainCheck.domain }} 解析到 {{ domainCheck.resolved_ips.join(' / ') || '127.0.0.1' }}（{{ domainCheck.hosts_configured ? '通过 /etc/hosts' : '通过 DNS 解析' }}），客户端可直接使用该域名访问。
+              </template>
+              <template v-else>
+                <strong>域名未指向本机</strong>：当前解析结果 {{ domainCheck.resolved_ips.length ? domainCheck.resolved_ips.join(' / ') : '无（解析失败）' }}。请任选其一配置后重新检测：
+                <div class="font-mono mt-4px">sudo sh -c 'echo "127.0.0.1 {{ domainCheck.domain }}" >> /etc/hosts'</div>
+                <div class="mt-2px">或到 DNS 服务商添加 A 记录：<span class="font-mono">{{ domainCheck.domain }} → 127.0.0.1</span></div>
+              </template>
+            </div>
+
+            <!-- 已保存证书状态 -->
+            <div v-if="tlsStatus?.mode === 'custom'" class="setting-row">
+              <div>
+                <div class="setting-label">当前证书</div>
+                <div class="setting-desc"><span class="font-mono">{{ tlsStatus.cert_path }}</span> —— 已存入应用数据目录，源文件变动不影响使用；证书续期后需重新上传</div>
+              </div>
+              <div class="flex items-center gap-8px">
+                <StatusBadge tone="ok" label="已生效" :dot="false" />
+                <button class="btn" @click="showUpload = !showUpload">{{ showUpload ? '收起' : '重新上传' }}</button>
+              </div>
+            </div>
+
+            <!-- 上传/粘贴自定义证书（未配置或点击重新上传时显示） -->
+            <div v-if="tlsStatus?.mode !== 'custom' || showUpload" class="rounded-md border border-solid border-line bg-surface-2 p-14px mb-4px">
+              <div class="text-13px font-semibold text-ink mb-4px">上传自己域名的证书</div>
+              <div class="text-12px text-ink-4 leading-[1.6] mb-12px">粘贴 PEM 内容或选择文件，保存后证书与私钥会复制到应用数据目录。适用于 Let's Encrypt 等公共 CA 签发的证书——客户端无需额外配置即可信任。</div>
+              <div class="mb-10px">
+                <div class="flex items-center justify-between mb-6px text-12px font-medium text-ink-3">
+                  <span>证书内容（PEM，可含证书链）</span>
+                  <button class="btn" @click="pickCertFile('cert')">选择文件…</button>
+                </div>
+                <el-input v-model="certPem" type="textarea" :rows="4" class="w-full font-mono" placeholder="-----BEGIN CERTIFICATE-----&#10;……&#10;-----END CERTIFICATE-----" />
+              </div>
+              <div class="mb-2px">
+                <div class="flex items-center justify-between mb-6px text-12px font-medium text-ink-3">
+                  <span>私钥内容（PEM）</span>
+                  <button class="btn" @click="pickCertFile('key')">选择文件…</button>
+                </div>
+                <el-input v-model="keyPem" type="textarea" :rows="4" class="w-full font-mono" placeholder="-----BEGIN PRIVATE KEY-----&#10;……&#10;-----END PRIVATE KEY-----" />
+              </div>
+              <div class="flex items-center gap-10px mt-12px">
+                <button class="btn accent" :disabled="certSaving" @click="onUploadCert">{{ certSaving ? '校验并保存中…' : '保存证书并应用' }}</button>
+                <span class="text-12px text-ink-4">保存后需重启应用生效</span>
+              </div>
+            </div>
+          </template>
         </div>
       </div>
 
@@ -288,12 +375,13 @@
 import { onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { runtime } from '@/lib/runtime'
-import { CopyDocument, Delete, Loading, Lock, Refresh, Setting, Tools, WarningFilled, Close } from '@element-plus/icons-vue'
+import { CopyDocument, Delete, Key, Loading, Lock, Refresh, Setting, Tools, WarningFilled, Close } from '@element-plus/icons-vue'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
 import { useTheme } from '@/composables/useTheme'
 import { useAutoStart } from '@/composables/useAutoStart'
 import { getSettings, updateSettings } from '@/api/settings'
+import { getTlsCustom, uploadTlsCustom, clearTlsCustom, checkTlsDomain, type TlsCustomStatus, type TlsDomainCheck } from '@/api/tls'
 import { listKeys, type ApiKey } from '@/api/keys'
 import { keyPermissionsApi, type KeyPermission } from '@/api/keyPermissions'
 import { maintenanceApi, type StorageStats } from '@/api/maintenance'
@@ -319,9 +407,10 @@ const compLevels = [
   { id: 'minimal', label: '最小' },
   { id: 'aggressive', label: '激进' },
 ]
-// 设置分类标签
+// 设置分类标签页
 const tabs = [
   { id: 'general', label: '通用', icon: Setting },
+  { id: 'https', label: 'HTTPS', icon: Key },
   { id: 'security', label: '安全与访问', icon: Lock },
   { id: 'advanced', label: '高级', icon: Tools },
 ]
@@ -334,6 +423,7 @@ const loading = ref(true)
 const form = reactive({
   proxy_port: 10168,
   tls_enabled: false,
+  tls_domain: '',
   openai_ua: '',
   anthropic_ua: '',
   hide_mapped_models: true,
@@ -394,6 +484,7 @@ function applySettings(data: Record<string, unknown>) {
   const g = (data.general ?? {}) as Record<string, unknown>
   if (g.proxy_port != null) form.proxy_port = Number(g.proxy_port)
   if (g.tls_enabled != null) form.tls_enabled = Boolean(g.tls_enabled)
+  if (g.tls_domain != null) form.tls_domain = String(g.tls_domain)
   if (g.openai_ua != null) form.openai_ua = String(g.openai_ua)
   if (g.anthropic_ua != null) form.anthropic_ua = String(g.anthropic_ua)
   if (g.hideMappedModels != null) form.hide_mapped_models = Boolean(g.hideMappedModels)
@@ -415,6 +506,9 @@ async function load() {
   try {
     const data = await getSettings()
     applySettings(data)
+    await loadTlsStatus()
+    // 自定义证书模式下已配置接入域名时自动检测本地绑定（hosts/DNS → 127.0.0.1）
+    if (certMode.value === 'custom' && form.tls_domain.trim()) void runDomainCheck()
   } catch {
     /* 后端未就绪 */
   } finally {
@@ -436,17 +530,16 @@ async function saveField(key: string, value: unknown) {
 }
 
 /**
- * HTTPS 开关切换：保存后提示重启（网关协议绑定在启动时决定）。
- * @param v 是否启用 HTTPS
+ * 重启确认弹窗：确认后经 Tauri relaunch 重启应用（证书/TLS 配置重启生效）。
+ * @param message 提示文案
  */
-async function onTlsChange(v: boolean) {
-  await saveField('tls_enabled', v)
+async function promptRestart(message: string) {
   try {
-    await ElMessageBox.confirm(
-      `已保存 HTTPS${v ? '启用' : '关闭'}设置，需重启应用后生效。现在重启吗？`,
-      '重启生效',
-      { confirmButtonText: '立即重启', cancelButtonText: '稍后手动重启', type: 'info' },
-    )
+    await ElMessageBox.confirm(message, '重启生效', {
+      confirmButtonText: '立即重启',
+      cancelButtonText: '稍后手动重启',
+      type: 'info',
+    })
     const { relaunch } = await import('@tauri-apps/plugin-process')
     await relaunch()
   } catch (e) {
@@ -455,6 +548,161 @@ async function onTlsChange(v: boolean) {
     } else if (e instanceof Error) {
       ElMessage.warning('已保存，但自动重启失败，请手动重启应用')
     }
+  }
+}
+
+/**
+ * HTTPS 开关切换：保存后提示重启（网关协议绑定在启动时决定）。
+ * @param v 是否启用 HTTPS
+ */
+async function onTlsChange(v: boolean) {
+  await saveField('tls_enabled', v)
+  await promptRestart(`已保存 HTTPS${v ? '启用' : '关闭'}设置，需重启应用后生效。现在重启吗？`)
+}
+
+// ===== HTTPS 证书配置 =====
+// 粘贴/上传的证书与私钥内容
+const certPem = ref('')
+const keyPem = ref('')
+// 自定义证书状态（auto/custom）
+const tlsStatus = ref<TlsCustomStatus | null>(null)
+// 证书来源选择（本地生成 auto / 自己域名的证书 custom）
+const certMode = ref<'auto' | 'custom'>('auto')
+const certSaving = ref(false)
+const certClearing = ref(false)
+// 已配置证书时默认隐藏上传区，点击「重新上传」展开
+const showUpload = ref(false)
+// 域名本地绑定检测结果
+const domainCheck = ref<TlsDomainCheck | null>(null)
+const domainChecking = ref(false)
+
+/**
+ * 加载自定义证书配置状态，并同步证书来源选择。
+ */
+async function loadTlsStatus() {
+  try {
+    tlsStatus.value = await getTlsCustom()
+    certMode.value = tlsStatus.value.mode === 'custom' ? 'custom' : 'auto'
+  } catch {
+    /* 后端未就绪时保持空 */
+  }
+}
+
+/**
+ * 切换证书来源：切到「本地生成」时清除已保存的自定义证书并清空接入域名。
+ */
+async function onCertModeChange(v: 'auto' | 'custom') {
+  if (v === 'custom') {
+    certMode.value = 'custom'
+    return
+  }
+  if (tlsStatus.value?.mode === 'custom') {
+    await onClearCert()
+    if (tlsStatus.value?.mode === 'custom') return // 清除失败，保持自定义模式
+  }
+  certMode.value = 'auto'
+  // 本地生成证书的 SAN 不含自定义域名，接入域名一并清空
+  if (form.tls_domain) {
+    form.tls_domain = ''
+    await saveField('tls_domain', '')
+    domainCheck.value = null
+  }
+}
+
+/**
+ * 选择本地证书/私钥文件，读取内容填充到对应输入框。
+ * @param target cert=证书 key=私钥
+ */
+function pickCertFile(target: 'cert' | 'key') {
+  const input = document.createElement('input')
+  input.type = 'file'
+  input.accept = '.pem,.crt,.cer,.key,.txt'
+  input.onchange = () => {
+    const f = input.files?.[0]
+    if (!f) return
+    const reader = new FileReader()
+    reader.onload = () => {
+      const text = String(reader.result ?? '').trim()
+      if (target === 'cert') certPem.value = text
+      else keyPem.value = text
+    }
+    reader.readAsText(f)
+  }
+  input.click()
+}
+
+/**
+ * 上传自定义证书：后端完整校验（可解析 + 私钥匹配）后复制到应用数据目录，
+ * 成功后提示重启生效。
+ */
+async function onUploadCert() {
+  if (!certPem.value.trim() || !keyPem.value.trim()) {
+    ElMessage.warning('请先填写证书与私钥内容')
+    return
+  }
+  certSaving.value = true
+  try {
+    tlsStatus.value = await uploadTlsCustom(certPem.value.trim(), keyPem.value.trim())
+    certPem.value = ''
+    keyPem.value = ''
+    showUpload.value = false
+    ElMessage.success('证书已保存')
+    await promptRestart('自定义证书已保存，重启应用后生效。现在重启吗？')
+  } catch (e) {
+    const detail = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+    ElMessage.error(detail ? `保存失败：${detail}` : '保存失败，请检查证书内容')
+  } finally {
+    certSaving.value = false
+  }
+}
+
+/**
+ * 清除自定义证书：删除应用数据目录内的副本，回退自动生成模式。
+ */
+async function onClearCert() {
+  certClearing.value = true
+  try {
+    tlsStatus.value = await clearTlsCustom()
+    certPem.value = ''
+    keyPem.value = ''
+    showUpload.value = false
+    ElMessage.success('已清除自定义证书')
+    await promptRestart('已清除自定义证书，重启后回退自动生成证书。现在重启吗？')
+  } catch {
+    ElMessage.error('清除失败')
+  } finally {
+    certClearing.value = false
+  }
+}
+
+/**
+ * 域名保存后自动触发本地绑定检测。
+ */
+async function onDomainSave() {
+  await saveField('tls_domain', form.tls_domain)
+  if (form.tls_domain.trim()) {
+    await runDomainCheck()
+  } else {
+    domainCheck.value = null
+  }
+}
+
+/**
+ * 检测接入域名是否已绑定到本机（/etc/hosts 条目或系统解析指向 127.0.0.1）。
+ */
+async function runDomainCheck() {
+  const d = form.tls_domain.trim()
+  if (!d) {
+    ElMessage.warning('请先填写接入域名')
+    return
+  }
+  domainChecking.value = true
+  try {
+    domainCheck.value = await checkTlsDomain(d)
+  } catch {
+    ElMessage.error('检测失败，请稍后重试')
+  } finally {
+    domainChecking.value = false
   }
 }
 

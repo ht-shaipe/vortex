@@ -132,18 +132,21 @@ pub fn get_home_dir() -> Option<PathBuf> {
         })
 }
 
-/// 解析智能体特定的 HOME 环境变量
-pub fn resolve_agent_home(env_var: &str, default_relative: &str) -> Option<PathBuf> {
+/// 解析智能体特定的 HOME 目录
+///
+/// 优先使用环境变量指定的目录（须存在），否则基于传入的 `home`
+/// 拼接默认相对路径。`home` 由调用方显式传入（测试隔离要求：
+/// 不得隐式读取进程 HOME，否则测试会污染真实用户目录）。
+pub fn resolve_agent_home(env_var: &str, home: &Path, default_relative: &str) -> PathBuf {
     // 优先使用环境变量
     if let Ok(val) = std::env::var(env_var) {
         let path = PathBuf::from(val);
         if path.exists() {
-            return Some(path);
+            return path;
         }
     }
 
-    // 回退到默认路径
-    get_home_dir().map(|h| h.join(default_relative))
+    home.join(default_relative)
 }
 
 #[cfg(test)]

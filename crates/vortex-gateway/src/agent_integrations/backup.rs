@@ -75,13 +75,10 @@ impl BackupManager {
             AgentKind::OpenCode => "opencode",
             AgentKind::Codex => "codex",
             AgentKind::QwenCode => "qwen",
-            AgentKind::GeminiCli => "gemini",
-            AgentKind::CursorAgent => "cursor",
+            AgentKind::Qoder => "qoder",
             AgentKind::Windsurf => "windsurf",
             AgentKind::Copilot => "copilot",
-            AgentKind::Aider => "aider",
             AgentKind::Zed => "zed",
-            AgentKind::Amp => "amp",
         };
         format!("{}_{}", agent_str, timestamp)
     }

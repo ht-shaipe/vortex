@@ -96,7 +96,7 @@
             {{ configuring === agent.kind ? '配置中...' : '一键配置' }}
           </button>
           <button
-            v-else-if="agent.vortex_status === 'configured'"
+            v-else-if="agent.supports_auto_config && agent.vortex_status === 'configured'"
             class="btn sm ghost action-btn"
             @click="showRestore(agent)"
           >
@@ -197,13 +197,10 @@ import logoClaude from '@/images/llm/claude.svg?url'
 import logoOpencode from '@/images/llm/opencode.svg?url'
 import logoCodex from '@/images/llm/codex.svg?url'
 import logoQwen from '@/images/llm/qwen.svg?url'
-import logoGemini from '@/images/llm/gemini.svg?url'
-import logoCursor from '@/images/llm/cursor.svg?url'
+import logoQoder from '@/images/llm/qoder.svg?url'
 import logoWindsurf from '@/images/llm/windsurf.svg?url'
 import logoCopilot from '@/images/llm/copilot.svg?url'
-import logoAider from '@/images/llm/aider.svg?url'
 import logoZed from '@/images/llm/zed.svg?url'
-import logoAmp from '@/images/llm/amp.svg?url'
 import {
   detectAgents as apiDetectAgents,
   previewConfig as apiPreviewConfig,
@@ -277,13 +274,10 @@ const agentLogoMap: Record<AgentKind, string> = {
   opencode: logoOpencode,
   codex: logoCodex,
   qwen_code: logoQwen,
-  gemini_cli: logoGemini,
-  cursor_agent: logoCursor,
+  qoder: logoQoder,
   windsurf: logoWindsurf,
   copilot: logoCopilot,
-  aider: logoAider,
   zed: logoZed,
-  amp: logoAmp,
 }
 
 // ─── 映射表 ───
@@ -294,13 +288,10 @@ const agentDisplayNames: Record<AgentKind, string> = {
   opencode: 'OpenCode',
   codex: 'Codex',
   qwen_code: 'Qwen Code',
-  gemini_cli: 'Gemini CLI',
-  cursor_agent: 'Cursor Agent',
+  qoder: 'Qoder',
   windsurf: 'Windsurf',
   copilot: 'GitHub Copilot',
-  aider: 'Aider',
   zed: 'Zed',
-  amp: 'Amp',
 }
 
 const agentIcons: Record<AgentKind, string> = {
@@ -309,13 +300,10 @@ const agentIcons: Record<AgentKind, string> = {
   opencode: 'O',
   codex: 'Cx',
   qwen_code: 'Q',
-  gemini_cli: 'G',
-  cursor_agent: 'A',
+  qoder: 'Q',
   windsurf: 'W',
   copilot: 'Co',
-  aider: 'Ai',
   zed: 'Z',
-  amp: 'Am',
 }
 
 const agentIconClasses: Record<AgentKind, string> = {
@@ -324,13 +312,10 @@ const agentIconClasses: Record<AgentKind, string> = {
   opencode: 'icon-opencode',
   codex: 'icon-codex',
   qwen_code: 'icon-qwen',
-  gemini_cli: 'icon-gemini',
-  cursor_agent: 'icon-cursor',
+  qoder: 'icon-qoder',
   windsurf: 'icon-windsurf',
   copilot: 'icon-copilot',
-  aider: 'icon-aider',
   zed: 'icon-zed',
-  amp: 'icon-amp',
 }
 
 const statusTextMap: Record<VortexConfigStatus, string> = {
@@ -398,12 +383,17 @@ function sortAgents(list: DetectedAgent[]): DetectedAgent[] {
   return [...list].sort((a, b) => Number(b.installed) - Number(a.installed))
 }
 
+/** 过滤掉本地映射中已下架的智能体（旧缓存兼容） */
+function filterKnownAgents(list: DetectedAgent[]): DetectedAgent[] {
+  return list.filter((a) => a.kind in agentDisplayNames)
+}
+
 async function detectAgents(force = false) {
   // 如果有缓存且未过期且非强制，直接使用缓存
   if (!force) {
     const cached = loadCache()
     if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
-      agents.value = sortAgents(cached.agents)
+      agents.value = sortAgents(filterKnownAgents(cached.agents))
       lastDetected.value = cached.timestamp
       return
     }
@@ -489,7 +479,7 @@ onMounted(() => {
   // 尝试从缓存加载
   const cached = loadCache()
   if (cached) {
-    agents.value = sortAgents(cached.agents)
+    agents.value = sortAgents(filterKnownAgents(cached.agents))
     lastDetected.value = cached.timestamp
 
     // 如果缓存已过期，自动重新检测
@@ -616,13 +606,10 @@ onMounted(() => {
 .agent-icon-wrap.icon-opencode { background: #0d0d0d; }
 .agent-icon-wrap.icon-codex    { background: #0a0a0a; }
 .agent-icon-wrap.icon-qwen     { background: #6d28d9; }
-.agent-icon-wrap.icon-gemini   { background: #4285f4; }
-.agent-icon-wrap.icon-cursor   { background: #1B1913; }
+.agent-icon-wrap.icon-qoder    { background: #0d1117; }
 .agent-icon-wrap.icon-windsurf { background: #0b1e2d; }
 .agent-icon-wrap.icon-copilot  { background: #0d1117; }
-.agent-icon-wrap.icon-aider    { background: #0d1117; }
 .agent-icon-wrap.icon-zed      { background: #1348DC; }
-.agent-icon-wrap.icon-amp      { background: transparent; }
 
 .agent-identity {
   flex: 1;

@@ -132,13 +132,41 @@ pub fn create_app_state(cfg: AppConfig) -> vortex_store::error::Result<Arc<AppSt
         db::settings::ensure_security_defaults(&conn)?;
     }
 
-    // TLS 开关解析：环境变量显式设置时优先，否则读数据库持久化设置（设置页开关）
+    // TLS 设置解析：环境变量显式设置时优先，否则读数据库持久化设置（设置页）
+    // - tls_enabled：HTTPS 开关
+    // - tls_cert_path / tls_key_path：外部证书（设置页「自定义证书」，缺省自动生成自签）
+    // - tls_domain：外部证书对应的接入域名（接入信息展示用）
     let mut cfg = cfg;
-    if !cfg.tls_env_explicit {
-        if let Ok(conn) = db::core::get_conn(&db_pool) {
+    {
+        let conn = db::core::get_conn(&db_pool).ok();
+        if let Some(conn) = conn {
             if let Ok(Some(general)) = db::settings::get(&conn, "settings", "general") {
-                if let Some(v) = general.get("tls_enabled").and_then(|v| v.as_bool()) {
-                    cfg.tls_enabled = v;
+                if !cfg.tls_env_explicit {
+                    if let Some(v) = general.get("tls_enabled").and_then(|v| v.as_bool()) {
+                        cfg.tls_enabled = v;
+                    }
+                }
+                // 环境变量未显式指定时，外部证书路径/接入域名读设置页持久化值
+                if cfg.tls_cert.is_none() {
+                    if let Some(v) = general.get("tls_cert_path").and_then(|v| v.as_str()) {
+                        if !v.trim().is_empty() {
+                            cfg.tls_cert = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                if cfg.tls_key.is_none() {
+                    if let Some(v) = general.get("tls_key_path").and_then(|v| v.as_str()) {
+                        if !v.trim().is_empty() {
+                            cfg.tls_key = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                if cfg.tls_domain.is_none() {
+                    if let Some(v) = general.get("tls_domain").and_then(|v| v.as_str()) {
+                        if !v.trim().is_empty() {
+                            cfg.tls_domain = Some(v.trim().to_string());
+                        }
+                    }
                 }
             }
         }
@@ -263,6 +291,10 @@ pub fn start_api_server(
                             .route("/usage/stats", web::get().to(api::management::usage::get_stats))
                             .route("/settings", web::get().to(api::management::settings::get_settings))
                             .route("/settings", web::patch().to(api::management::settings::update_settings))
+                            .route("/tls/custom", web::get().to(api::management::tls::get_custom_cert))
+                            .route("/tls/custom", web::put().to(api::management::tls::upload_custom_cert))
+                            .route("/tls/custom", web::delete().to(api::management::tls::clear_custom_cert))
+                            .route("/tls/domain-check", web::get().to(api::management::tls::domain_check))
                             .route("/push-events", web::get().to(api::management::push_events::list_recent))
                             .route("/free-tokens", web::get().to(api::management::free_tokens::list_sites))
                             .route("/free-tokens", web::post().to(api::management::free_tokens::create_site))
@@ -332,25 +364,41 @@ pub fn start_api_server(
                 .bind(format!("0.0.0.0:{}", port))
                 .expect("Failed to bind server");
             let srv = if state.config.tls_enabled {
-                let tls_cfg = tls::ensure_tls(&state.config)
-                    .unwrap_or_else(|e| panic!("TLS 初始化失败: {}（可检查 VORTEX_TLS_CERT/VORTEX_TLS_KEY 或删除数据目录下 tls/ 重试）", e));
-                let https_port = state.config.tls_https_port;
-                match std::net::TcpListener::bind(("0.0.0.0", https_port)) {
-                    Ok(lst) => {
-                        log::info!("[TLS] HTTPS 已启用，监听 0.0.0.0:{}（HTTP 继续保留在 0.0.0.0:{}）", https_port, port);
-                        log::info!(
-                            "[TLS] 提示: 基于 Node.js / rustls-webpki 的 CLI 工具不读系统钥匙串，连接 https 失败（MODEL_TLS_VALIDATION_FAILED / UnknownCA）时可改用 http://localhost:{}；\
-                             Node 系工具也可设 NODE_EXTRA_CA_CERTS=\"{}\" 后使用 https",
-                            port,
-                            state.config.data_dir.join("tls").join("ca.pem").display()
-                        );
-                        server
-                            .listen_rustls(lst, tls_cfg)
-                            .expect("Failed to attach TLS listener")
-                            .run()
+                // 证书加载失败（如设置页配置的外部证书路径不存在/格式错误）时
+                // 降级为仅 HTTP 并告警，避免错误配置导致应用无法启动
+                match tls::ensure_tls(&state.config) {
+                    Ok(tls_cfg) => {
+                        let https_port = state.config.tls_https_port;
+                        match std::net::TcpListener::bind(("0.0.0.0", https_port)) {
+                            Ok(lst) => {
+                                log::info!("[TLS] HTTPS 已启用，监听 0.0.0.0:{}（HTTP 继续保留在 0.0.0.0:{}）", https_port, port);
+                                // 自签模式提示客户端信任 CA；外部证书模式（真 CA 签发）无需此提示
+                                if state.config.tls_cert.is_none() {
+                                    log::info!(
+                                        "[TLS] 提示: 基于 Node.js / rustls-webpki 的 CLI 工具不读系统钥匙串，连接 https 失败（MODEL_TLS_VALIDATION_FAILED / UnknownCA）时可改用 http://localhost:{}；\
+                                         Node 系工具也可设 NODE_EXTRA_CA_CERTS=\"{}\" 后使用 https",
+                                        port,
+                                        state.config.data_dir.join("tls").join("ca.pem").display()
+                                    );
+                                }
+                                server
+                                    .listen_rustls(lst, tls_cfg)
+                                    .expect("Failed to attach TLS listener")
+                                    .run()
+                            }
+                            Err(e) => {
+                                log::warn!("[TLS] HTTPS 端口 {} 绑定失败（{}），本次仅提供 HTTP 服务", https_port, e);
+                                server.run()
+                            }
+                        }
                     }
                     Err(e) => {
-                        log::warn!("[TLS] HTTPS 端口 {} 绑定失败（{}），本次仅提供 HTTP 服务", https_port, e);
+                        log::error!(
+                            "[TLS] 证书加载失败（{}），本次仅提供 HTTP 服务。\
+                             若在设置页配置了自定义证书，请检查路径与 PEM 格式；\
+                             或清空自定义证书改回自动生成模式",
+                            e
+                        );
                         server.run()
                     }
                 }

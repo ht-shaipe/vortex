@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use crate::agent_integrations::{
+use crate::agent_integrations::{ DetectContext,
     AgentAdapter, AgentKind, ConfigPreview, ConfigResult, DetectedAgent,
     RestoreResult, VortexConfigStatus, VortexGatewayConfig,
 };
@@ -68,16 +68,13 @@ impl AgentAdapter for DetectOnlyAdapter {
         self.kind
     }
 
-    fn detect(&self, home: &Path) -> Result<DetectedAgent, String> {
+    fn detect(&self, ctx: &DetectContext) -> Result<DetectedAgent, String> {
+        let home = &ctx.home;
         // 根据智能体类型确定可执行文件名
         let exe_name = match self.kind {
-            AgentKind::GeminiCli => "gemini",
-            AgentKind::CursorAgent => "cursor-agent",
             AgentKind::Windsurf => "windsurf",
             AgentKind::Copilot => "copilot",
-            AgentKind::Aider => "aider",
             AgentKind::Zed => "zed",
-            AgentKind::Amp => "amp",
             _ => return Err(format!("不支持的智能体类型: {:?}", self.kind)),
         };
 
@@ -102,6 +99,21 @@ impl AgentAdapter for DetectOnlyAdapter {
             .map(|p| home.join(p))
             .filter(|p| p.exists());
 
+        // 检查配置文件内容是否提及 Vortex（如 Zed 手动配置
+        // language_models.openai_compatible.Vortex）。
+        // Zed 的 settings.json 是 JSONC（含注释），无法可靠解析为 JSON，
+        // 故用文本包含判断
+        let vortex_status = config_path
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map_or(VortexConfigStatus::NotConfigured, |content| {
+                if content.to_lowercase().contains("vortex") {
+                    VortexConfigStatus::Configured
+                } else {
+                    VortexConfigStatus::NotConfigured
+                }
+            });
+
         Ok(DetectedAgent {
             kind: self.kind,
             installed,
@@ -111,7 +123,7 @@ impl AgentAdapter for DetectOnlyAdapter {
             config_path,
             supports_auto_config: false,
             unsupported_reason: Some(self.reason.to_string()),
-            vortex_status: VortexConfigStatus::NotConfigured,
+            vortex_status,
         })
     }
 

@@ -5,7 +5,7 @@
 use tempfile::TempDir;
 
 use crate::agent_integrations::{
-    AdapterRegistry, AgentKind, VortexGatewayConfig, ModelInfo,
+    AdapterRegistry, AgentKind, DetectContext, VortexGatewayConfig, ModelInfo,
 };
 
 /// 创建测试用的网关配置
@@ -27,7 +27,8 @@ fn create_test_config() -> VortexGatewayConfig {
                 context_window: Some(200000),
             },
         ],
-        "http",
+        None,
+        10169,
     )
 }
 
@@ -57,10 +58,11 @@ fn test_agent_kind_supports_auto_config() {
     assert!(AgentKind::OpenCode.supports_auto_config());
     assert!(AgentKind::Codex.supports_auto_config());
     assert!(AgentKind::QwenCode.supports_auto_config());
+    assert!(AgentKind::Qoder.supports_auto_config());
 
     // 不支持自动配置的智能体
-    assert!(!AgentKind::GeminiCli.supports_auto_config());
-    assert!(!AgentKind::CursorAgent.supports_auto_config());
+    assert!(!AgentKind::Windsurf.supports_auto_config());
+    assert!(!AgentKind::Zed.supports_auto_config());
 }
 
 #[test]
@@ -74,12 +76,33 @@ fn test_vortex_gateway_config() {
 }
 
 #[test]
+fn test_vortex_gateway_config_with_domain() {
+    // 自定义证书 + 接入域名：接入地址使用域名 HTTPS（公共 CA 零配置信任）
+    let config = VortexGatewayConfig::new(
+        10168,
+        "test-token-12345".to_string(),
+        vec![],
+        Some("loc.htui.cc"),
+        10169,
+    );
+    assert_eq!(config.openai_base_url, "https://loc.htui.cc:10169/v1");
+    assert_eq!(config.anthropic_base_url, "https://loc.htui.cc:10169");
+}
+
+fn test_ctx(home: &std::path::Path) -> DetectContext {
+    DetectContext::new(
+        home.to_path_buf(),
+        vec!["127.0.0.1:10168".to_string(), "loc.htui.cc:10169".to_string()],
+    )
+}
+
+#[test]
 fn test_detect_with_empty_home() {
     let temp_dir = TempDir::new().unwrap();
     let home = temp_dir.path().to_path_buf();
-    
+
     let registry = AdapterRegistry::new();
-    let agents = registry.detect_all(&home);
+    let agents = registry.detect_all(&test_ctx(&home));
     
     // 应该返回所有已知的智能体类型
     assert_eq!(agents.len(), AgentKind::ALL.len());
@@ -88,6 +111,43 @@ fn test_detect_with_empty_home() {
     for (i, agent) in agents.iter().enumerate() {
         assert_eq!(agent.kind, AgentKind::ALL[i]);
     }
+}
+
+#[test]
+fn test_detect_only_zed_vortex_status() {
+    use crate::agent_integrations::adapters::detect_only::DetectOnlyAdapter;
+    use crate::agent_integrations::AgentAdapter;
+    use crate::agent_integrations::VortexConfigStatus;
+
+    let temp_dir = TempDir::new().unwrap();
+    let home = temp_dir.path();
+    let zed_dir = home.join(".config/zed");
+    std::fs::create_dir_all(&zed_dir).unwrap();
+
+    // 未配置：settings.json 不含 Vortex
+    let settings = zed_dir.join("settings.json");
+    std::fs::write(&settings, "// Zed settings\n{\n  \"language_models\": {}\n}\n").unwrap();
+    let adapter = DetectOnlyAdapter::new(
+        AgentKind::Zed,
+        "Zed 暂不支持自动配置，请在 settings.json 中手动设置",
+    );
+    let detected = adapter.detect(&test_ctx(home)).unwrap();
+    assert_eq!(detected.vortex_status, VortexConfigStatus::NotConfigured);
+
+    // 已配置：JSONC（含注释）中提及 Vortex 提供方即视为已接入
+    std::fs::write(
+        &settings,
+        "// Zed settings\n{\n  \"language_models\": {\n    \"openai_compatible\": {\n      \"Vortex\": {\n        \"api_url\": \"https://loc.htui.cc:10169/v1\"\n      }\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    let detected = adapter.detect(&test_ctx(home)).unwrap();
+    assert_eq!(detected.vortex_status, VortexConfigStatus::Configured);
+    assert!(detected.config_exists);
+
+    // 清空配置文件后回到未接入
+    std::fs::write(&settings, "{}\n").unwrap();
+    let detected = adapter.detect(&test_ctx(home)).unwrap();
+    assert_eq!(detected.vortex_status, VortexConfigStatus::NotConfigured);
 }
 
 #[test]

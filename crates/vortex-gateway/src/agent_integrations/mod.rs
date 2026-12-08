@@ -36,20 +36,14 @@ pub enum AgentKind {
     Codex,
     /// Qwen Code
     QwenCode,
-    /// Gemini CLI (仅检测)
-    GeminiCli,
-    /// Cursor Agent (仅检测)
-    CursorAgent,
+    /// Qoder
+    Qoder,
     /// Windsurf / Codeium (仅检测)
     Windsurf,
     /// GitHub Copilot (仅检测)
     Copilot,
-    /// Aider (仅检测)
-    Aider,
     /// Zed Editor (仅检测)
     Zed,
-    /// Amp (仅检测)
-    Amp,
 }
 
 impl AgentKind {
@@ -60,13 +54,10 @@ impl AgentKind {
         AgentKind::OpenCode,
         AgentKind::Codex,
         AgentKind::QwenCode,
-        AgentKind::GeminiCli,
-        AgentKind::CursorAgent,
+        AgentKind::Qoder,
         AgentKind::Windsurf,
         AgentKind::Copilot,
-        AgentKind::Aider,
         AgentKind::Zed,
-        AgentKind::Amp,
     ];
 
     /// 智能体显示名称
@@ -77,13 +68,10 @@ impl AgentKind {
             AgentKind::OpenCode => "OpenCode",
             AgentKind::Codex => "Codex",
             AgentKind::QwenCode => "Qwen Code",
-            AgentKind::GeminiCli => "Gemini CLI",
-            AgentKind::CursorAgent => "Cursor Agent",
+            AgentKind::Qoder => "Qoder",
             AgentKind::Windsurf => "Windsurf",
             AgentKind::Copilot => "GitHub Copilot",
-            AgentKind::Aider => "Aider",
             AgentKind::Zed => "Zed",
-            AgentKind::Amp => "Amp",
         }
     }
 
@@ -99,6 +87,7 @@ impl AgentKind {
                 | AgentKind::OpenCode
                 | AgentKind::Codex
                 | AgentKind::QwenCode
+                | AgentKind::Qoder
         )
     }
 
@@ -107,16 +96,13 @@ impl AgentKind {
         match self {
             AgentKind::Dsh => vec![".dsh/settings.yaml", ".dsh/.credentials.yaml"],
             AgentKind::ClaudeCode => vec![".claude/settings.json"],
-            AgentKind::OpenCode => vec![".config/opencode/opencode.json"],
+            AgentKind::OpenCode => vec![".config/opencode/opencode.json", ".config/opencode/opencode.jsonc"],
             AgentKind::Codex => vec![".codex/config.toml"],
             AgentKind::QwenCode => vec![".qwen/settings.json", ".qwen/.env"],
-            AgentKind::GeminiCli => vec![".gemini/settings.json"],
-            AgentKind::CursorAgent => vec![],
+            AgentKind::Qoder => vec![".qoder/settings.json"],
             AgentKind::Windsurf => vec![".codeium/windsurf/config.json"],
             AgentKind::Copilot => vec![],
-            AgentKind::Aider => vec![".aider.conf.yml"],
             AgentKind::Zed => vec![".config/zed/settings.json"],
-            AgentKind::Amp => vec![".amp/settings.json"],
         }
     }
 }
@@ -259,11 +245,27 @@ pub struct ModelInfo {
 impl VortexGatewayConfig {
     /// 创建网关配置
     ///
-    /// 第三方 Agent 配置恒定使用 HTTP 主端口：多数 CLI（如 Claude Code）基于 Node，
-    /// 其 CA 列表为内置根证书，不读系统钥匙串，自签 HTTPS 会导致连接失败。
-    pub fn new(port: u16, token: String, models: Vec<ModelInfo>, _scheme: &str) -> Self {
-        let openai_base_url = format!("http://127.0.0.1:{}/v1", port);
-        let anthropic_base_url = format!("http://127.0.0.1:{}", port);
+    /// - 配置了自定义证书与接入域名（公共 CA 签发，如 Let's Encrypt）时，
+    ///   写入 `https://{domain}:{https_port}`：Node 系 CLI 信任公共根证书，零配置可用；
+    /// - 否则恒定 HTTP 主端口：多数 CLI（如 Claude Code）基于 Node，CA 列表为内置
+    ///   根证书且不读系统钥匙串，自签 HTTPS 会导致连接失败。
+    pub fn new(
+        port: u16,
+        token: String,
+        models: Vec<ModelInfo>,
+        https_domain: Option<&str>,
+        https_port: u16,
+    ) -> Self {
+        let (openai_base_url, anthropic_base_url) = match https_domain {
+            Some(domain) => (
+                format!("https://{}:{}/v1", domain, https_port),
+                format!("https://{}:{}", domain, https_port),
+            ),
+            None => (
+                format!("http://127.0.0.1:{}/v1", port),
+                format!("http://127.0.0.1:{}", port),
+            ),
+        };
         Self {
             port,
             token,
@@ -271,6 +273,29 @@ impl VortexGatewayConfig {
             openai_base_url,
             anthropic_base_url,
         }
+    }
+}
+
+/// 智能体检测上下文
+pub struct DetectContext {
+    /// 用户主目录
+    pub home: PathBuf,
+    /// 网关自身的接入地址列表（host:port 形式）
+    ///
+    /// 用于判断下游智能体的配置（如 Qoder provider 的 baseUrl）
+    /// 是否指向本网关——此类 URL 不含 "vortex" 字样，只能按地址匹配。
+    pub gateway_hosts: Vec<String>,
+}
+
+impl DetectContext {
+    /// 创建检测上下文
+    pub fn new(home: PathBuf, gateway_hosts: Vec<String>) -> Self {
+        Self { home, gateway_hosts }
+    }
+
+    /// 判断给定 URL 是否指向本网关（host:port 包含匹配）
+    pub fn is_gateway_url(&self, url: &str) -> bool {
+        self.gateway_hosts.iter().any(|h| url.contains(h.as_str()))
     }
 }
 
@@ -283,7 +308,7 @@ pub trait AgentAdapter: Send + Sync {
     fn kind(&self) -> AgentKind;
 
     /// 检测智能体是否已安装
-    fn detect(&self, home: &Path) -> Result<DetectedAgent, String>;
+    fn detect(&self, ctx: &DetectContext) -> Result<DetectedAgent, String>;
 
     /// 生成配置预览
     fn preview(
@@ -334,20 +359,7 @@ impl AdapterRegistry {
             AgentKind::QwenCode,
             Box::new(adapters::qwen_code::QwenCodeAdapter::new()),
         );
-        adapters.insert(
-            AgentKind::GeminiCli,
-            Box::new(adapters::detect_only::DetectOnlyAdapter::new(
-                AgentKind::GeminiCli,
-                "Gemini CLI 暂不支持自动配置，请手动设置 base_url",
-            )),
-        );
-        adapters.insert(
-            AgentKind::CursorAgent,
-            Box::new(adapters::detect_only::DetectOnlyAdapter::new(
-                AgentKind::CursorAgent,
-                "Cursor 需要通过 IDE 设置界面配置",
-            )),
-        );
+        adapters.insert(AgentKind::Qoder, Box::new(adapters::qoder::QoderAdapter::new()));
         adapters.insert(
             AgentKind::Windsurf,
             Box::new(adapters::detect_only::DetectOnlyAdapter::new(
@@ -363,24 +375,10 @@ impl AdapterRegistry {
             )),
         );
         adapters.insert(
-            AgentKind::Aider,
-            Box::new(adapters::detect_only::DetectOnlyAdapter::new(
-                AgentKind::Aider,
-                "Aider 暂不支持自动配置，请在 .aider.conf.yml 中手动设置",
-            )),
-        );
-        adapters.insert(
             AgentKind::Zed,
             Box::new(adapters::detect_only::DetectOnlyAdapter::new(
                 AgentKind::Zed,
                 "Zed 暂不支持自动配置，请在 settings.json 中手动设置",
-            )),
-        );
-        adapters.insert(
-            AgentKind::Amp,
-            Box::new(adapters::detect_only::DetectOnlyAdapter::new(
-                AgentKind::Amp,
-                "Amp 暂不支持自动配置，请手动设置 base_url",
             )),
         );
 
@@ -393,12 +391,12 @@ impl AdapterRegistry {
     }
 
     /// 检测所有智能体
-    pub fn detect_all(&self, home: &Path) -> Vec<DetectedAgent> {
+    pub fn detect_all(&self, ctx: &DetectContext) -> Vec<DetectedAgent> {
         AgentKind::ALL
             .iter()
             .filter_map(|kind| {
                 self.get(*kind)
-                    .and_then(|adapter| adapter.detect(home).ok())
+                    .and_then(|adapter| adapter.detect(ctx).ok())
             })
             .collect()
     }

@@ -12,8 +12,9 @@ use crate::agent_integrations::AgentKind;
 use crate::services::agent_service;
 
 /// `GET /api/agents/detect` — 检测所有智能体。
-pub async fn detect_agents() -> HttpResponse {
-    let result = tokio::task::spawn_blocking(agent_service::detect_agents).await;
+pub async fn detect_agents(state: web::Data<Arc<AppState>>) -> HttpResponse {
+    let state = state.clone();
+    let result = tokio::task::spawn_blocking(move || agent_service::detect_agents(&state)).await;
     match result {
         Ok(Ok(resp)) => HttpResponse::Ok().json(resp),
         Ok(Err(e)) => HttpResponse::InternalServerError().json(json!({ "error": e })),

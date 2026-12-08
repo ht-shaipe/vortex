@@ -332,6 +332,8 @@ pub struct ProviderDef {
 | `POST /api/agents/apply` | 应用智能体配置（写入前自动备份） |
 | `POST /api/agents/restore` | 从备份恢复智能体配置 |
 | `GET /api/agents/backups` | 列出所有配置备份 |
+| `GET/PUT/DELETE /api/tls/custom` | 自定义证书状态 / 上传 PEM 内容（校验后复制到 `<data_dir>/tls/custom_cert.pem` + `custom_key.pem`，私钥 0600）/ 清除并删除副本、回退自动生成 |
+| `GET /api/tls/domain-check?domain=x` | 接入域名本机绑定检测：`hosts_configured`（/etc/hosts 有 127.0.0.1 条目，信息性）+ `resolves_to_loopback`（系统解析指向回环，权威判定）+ 解析 IP 列表 |
 | `POST /api/chat/cancel` | 取消进行中的流式对话 |
 
 ### 10. Services 层 (`vortex-gateway/src/services/`)
@@ -393,9 +395,11 @@ pub struct ProviderDef {
 
 本地 HTTPS 支持，双端口模式：主端口始终 HTTP，`VORTEX_TLS` 启用（或数据库设置 `general.tls_enabled`，环境变量显式设置时优先）后另在 `tls_https_port`（默认 `port + 1`）提供 HTTPS。
 
-- **证书生成**：外部 `VORTEX_TLS_CERT` / `VORTEX_TLS_KEY` 优先；否则自动生成本地 CA（10 年）+ 服务器证书（SAN：localhost / 127.0.0.1 / ::1 / 主机名），持久化到 `<data_dir>/tls/`（私钥 0600，模式同 `.encryption_key`）
-- **信任安装**：macOS 上后台线程执行 `security add-trusted-cert` 装入用户钥匙串（可能等待 GUI 授权，故不阻塞启动；已信任时跳过）
-- **绑定策略**：先绑主端口 HTTP，再用本进程持有的 `std::net::TcpListener` 经 `listen_rustls` 交给 actix（消除端口竞态）；HTTPS 端口被占时降级仅 HTTP 并告警，不 panic
+- **证书生成**：证书来源二选一（设置页 HTTPS tab 单选）——①「本地生成」（默认）：自动生成本地 CA（10 年）+ 服务器证书（SAN：localhost / 127.0.0.1 / ::1 / 主机名），持久化到 `<data_dir>/tls/`（私钥 0600，模式同 `.encryption_key`）；②「自己域名的证书」：粘贴/上传 PEM 内容，后端 `build_server_config` 完整校验（证书+私钥可解析且匹配）后复制到 `<data_dir>/tls/custom_cert.pem` + `custom_key.pem`（私钥 0600），DB 记录指向副本路径，源文件被删不影响使用，证书续期后需重新上传。环境变量 `VORTEX_TLS_CERT` / `VORTEX_TLS_KEY` 显式设置时最优先（代码层面保留，UI 不再暴露路径方式）；证书加载失败降级仅 HTTP 并告警，不 panic
+- **接入域名**：`general.tls_domain`（或 `VORTEX_TLS_DOMAIN`）为外部证书对应域名，经 `/api/health` 的 `https_domain` 字段暴露，接入指南与实时路由页据此展示 `https://域名:端口`；自签模式该值为空，按 localhost 展示并提示 NODE_EXTRA_CA_CERTS
+- **域名绑定检测**（`/api/tls/domain-check`）：设置页 HTTPS tab 保存域名后自动/手动检测该域名是否已指向本机——读 `/etc/hosts` 是否有对应回环条目（`hosts_configured`，信息性），再经 getaddrinfo 系统解析取 A/AAAA 记录判断是否指向回环地址（`resolves_to_loopback`，权威判定 `ok`）；前端成功时展示绑定方式（hosts/DNS），失败时给出 hosts 追加命令与 DNS A 记录两种指引
+- **信任安装**：macOS 上后台线程执行 `security add-trusted-cert` 装入用户钥匙串（可能等待 GUI 授权，故不阻塞启动；已信任时跳过；外部证书模式不安装）
+- **绑定策略**：先绑主端口 HTTP，再用本进程持有的 `std::net::TcpListener` 经 `listen_rustls` 交给 actix（消除端口竞态）；HTTPS 端口被占或证书加载失败（如设置页路径错误）时降级仅 HTTP 并告警，不 panic
 - **TLS 栈**：actix-web `rustls` feature（rustls 0.20，与 awc 客户端依赖树一致）
 
 ### 15. 网页版平台桥接（`ai-web-provider` + `web_provider_service`）
@@ -556,12 +560,13 @@ AppLayout
 | `VORTEX_LOG_LEVEL` | info | 日志级别 |
 | `VORTEX_TLS` | false | 启用本地 HTTPS（见「核心模块 · TLS」） |
 | `VORTEX_TLS_HTTPS_PORT` | port+1 | HTTPS 监听端口 |
-| `VORTEX_TLS_CERT` / `VORTEX_TLS_KEY` | 自动生成 | 外部证书/私钥 PEM 路径 |
+| `VORTEX_TLS_CERT` / `VORTEX_TLS_KEY` | 自动生成 | 外部证书/私钥 PEM 路径（也可在设置页「自定义证书」配置，环境变量优先） |
+| `VORTEX_TLS_DOMAIN` | 空 | 外部证书对应的接入域名（也可在设置页配置，接入信息展示用） |
 
 ### 设置存储
 
 设置存储在 `key_value` 表中：
-- `settings/general` — 通用设置 (port, requireApiKey, theme, tls_enabled)
+- `settings/general` — 通用设置 (port, requireApiKey, theme, tls_enabled, tls_cert_path, tls_key_path, tls_domain)
 
 ## 错误处理 (`error.rs`)
 

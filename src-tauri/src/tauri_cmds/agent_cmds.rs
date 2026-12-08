@@ -15,8 +15,10 @@ use vortex_gateway::services::agent_service::{
 
 /// 检测本机已安装且可配置的 AI 编程智能体。
 #[tauri::command]
-pub async fn agent_detect() -> Result<DetectAgentsResponse, String> {
-    agent_service::detect_agents()
+pub async fn agent_detect(
+    state: State<'_, Arc<AppState>>,
+) -> Result<DetectAgentsResponse, String> {
+    agent_service::detect_agents(&state)
 }
 
 /// 预览某个智能体的配置变更（不落盘）。

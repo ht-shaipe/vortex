@@ -130,6 +130,13 @@
                 </div>
               </div>
             </div>
+            <div class="access-row flex items-center gap-12px py-4px">
+              <span class="access-label w-90px shrink-0 text-12px font-medium text-ink-3">访问令牌</span>
+              <CopyableBlock :text="token" variant="inline">
+                <span v-if="token" class="font-mono">{{ token }}</span>
+                <span v-else class="text-ink-4">未生成，可在「设置 · 安全与访问」中开启并生成</span>
+              </CopyableBlock>
+            </div>
           </div>
         </div>
 
@@ -171,12 +178,15 @@ import { listProviders } from '@/api/providers'
 import { gatewayBase } from '@/lib/gateway'
 import { modelCatalogApi } from '@/api/modelCatalog'
 import { statsApi, type StatsOverview } from '@/api/stats'
+import { getSettings } from '@/api/settings'
 import TrendBadge from '@/components/stats/TrendBadge.vue'
 import { formatTokenCompact, fmtInt } from '@/lib/format'
 
 // 网关双协议端口：HTTP 恒可用，HTTPS 仅在设置页开启后有值
 const httpPort = ref(10168)
 const httpsPort = ref<number | null>(null)
+// 外部证书对应的接入域名（空 = 自签模式，按 localhost 展示）
+const httpsDomain = ref('')
 
 // 对外协议定义
 const protocols = [
@@ -184,11 +194,18 @@ const protocols = [
   { name: 'Anthropic 协议', tag: 'ANT', cls: 'ant' },
 ]
 
-// 客户端接入端点：每协议一行，行内并排 HTTP / HTTPS 地址（未启用 HTTPS 时仅 HTTP）
+// 客户端接入端点：每协议一行，行内并排 HTTP / HTTPS 地址（未启用 HTTPS 时仅 HTTP）；
+// 配置了接入域名时 host 统一用域名展示（域名已指向 127.0.0.1）
 const endpoints = computed(() => {
+  const host = httpsDomain.value || 'localhost'
   const mk = (path: string) => {
-    const urls = [{ tag: 'HTTP', url: `http://localhost:${httpPort.value}${path}` }]
-    if (httpsPort.value) urls.push({ tag: 'HTTPS', url: `https://localhost:${httpsPort.value}${path}` })
+    const urls = [{ tag: 'HTTP', url: `http://${host}:${httpPort.value}${path}` }]
+    if (httpsPort.value) {
+      urls.push({
+        tag: 'HTTPS',
+        url: `https://${host}:${httpsPort.value}${path}`,
+      })
+    }
     return urls
   }
   return [
@@ -204,8 +221,23 @@ async function loadGatewayAddrs() {
     const data = await res.json()
     if (data.http_port) httpPort.value = Number(data.http_port)
     httpsPort.value = data.https_port ? Number(data.https_port) : null
+    httpsDomain.value = data.https_domain || ''
   } catch {
     /* 后端未就绪时保持默认 */
+  }
+}
+
+// 访问令牌（客户端接入时填入 API Key 字段）
+const token = ref('')
+
+/** 从安全设置读取访问令牌。 */
+async function loadToken() {
+  try {
+    const data = await getSettings()
+    const s = (data.security ?? {}) as Record<string, unknown>
+    if (s.token != null) token.value = String(s.token)
+  } catch {
+    /* 后端未就绪时保持空值 */
   }
 }
 
@@ -331,6 +363,7 @@ function onResize(): void {
 
 onMounted(() => {
   void loadGatewayAddrs()
+  void loadToken()
   window.addEventListener('resize', onResize)
   // 容器尺寸变化（窗口缩放、侧栏折叠等）时重算连线
   if (topoEl.value && typeof ResizeObserver !== 'undefined') {

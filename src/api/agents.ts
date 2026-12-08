@@ -9,8 +9,7 @@ import client from './client'
 
 export type AgentKind =
   | 'dsh' | 'claude_code' | 'opencode' | 'codex' | 'qwen_code'
-  | 'gemini_cli' | 'cursor_agent' | 'windsurf' | 'copilot'
-  | 'aider' | 'zed' | 'amp'
+  | 'qoder' | 'windsurf' | 'copilot' | 'zed'
 
 export type VortexConfigStatus = 'not_configured' | 'configured' | 'needs_update' | 'conflict' | 'failed'
 export type FileOperation = 'create' | 'modify' | 'delete'

@@ -38,6 +38,9 @@ pub struct AppConfig {
     pub tls_cert: Option<String>,
     /// 外部私钥 PEM 路径（可选）。
     pub tls_key: Option<String>,
+    /// 外部证书对应的接入域名（可选）。用于接入信息展示与下游配置指引，
+    /// 需与证书 SAN 匹配（如 `loc.htui.cc`，DNS 指向 127.0.0.1）。
+    pub tls_domain: Option<String>,
     /// HTTPS 监听端口（双端口模式：主端口保持 HTTP，HTTPS 在此端口）。默认 `port + 1`。
     pub tls_https_port: u16,
 }
@@ -59,6 +62,7 @@ impl AppConfig {
     /// | `VORTEX_HUB_TOKEN` | hub 管理接口认证令牌（可选，Bearer 方式携带） | 空 |
     /// | `VORTEX_TLS` | 是否启用 HTTPS（同一端口切换协议） | `false` |
     /// | `VORTEX_TLS_CERT` / `VORTEX_TLS_KEY` | 外部证书/私钥 PEM 路径（可选，缺省自动生成自签证书） | 空 |
+    /// | `VORTEX_TLS_DOMAIN` | 外部证书对应的接入域名（可选，接入信息展示用） | 空 |
     ///
     /// # 返回值
     ///
@@ -124,6 +128,8 @@ impl AppConfig {
             // 外部 TLS 证书/私钥路径（可选）
             tls_cert: std::env::var("VORTEX_TLS_CERT").ok().filter(|s| !s.is_empty()),
             tls_key: std::env::var("VORTEX_TLS_KEY").ok().filter(|s| !s.is_empty()),
+            // 外部证书对应的接入域名（可选，用于接入信息展示，如 loc.htui.cc）
+            tls_domain: std::env::var("VORTEX_TLS_DOMAIN").ok().filter(|s| !s.is_empty()),
         };
         // HTTPS 端口未显式指定时默认为主端口 + 1
         let mut this = out;

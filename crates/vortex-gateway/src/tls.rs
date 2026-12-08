@@ -450,7 +450,10 @@ fn server_path_of(ca_path: &Path) -> String {
 }
 
 /// 从 PEM 文本组装 rustls 服务端配置。
-fn build_server_config(cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConfig, String> {
+///
+/// `pub(crate)`：除 TLS 启动外，管理端点上传自定义证书时用它做完整校验
+/// （证书可解析 + 私钥可解析 + 证书私钥匹配）。
+pub(crate) fn build_server_config(cert_pem: &str, key_pem: &str) -> Result<rustls::ServerConfig, String> {
     let certs: Vec<rustls::Certificate> = rustls_pemfile::certs(&mut cert_pem.as_bytes())
         .map_err(|e| format!("解析证书失败: {}", e))?
         .into_iter()

@@ -53,6 +53,8 @@ pub fn detect_agent(headers: &HeaderMap) -> Option<String> {
         Some("opencode".into())
     } else if ua.contains("qwen") {
         Some("qwen_code".into())
+    } else if ua.contains("qoder") {
+        Some("qoder".into())
     } else if ua.contains("dsh") || ua.contains("deepseek") {
         Some("dsh".into())
     } else if ua.contains("codex") {
@@ -63,12 +65,21 @@ pub fn detect_agent(headers: &HeaderMap) -> Option<String> {
     // 未命中已知指纹时，回退按 UA 首个产品标识归类，
     // 使未知 CLI（如 workbuddy/5.5.6 cli/2.137.1）也能参与占用避让
     let detected = detected.or_else(|| parse_agent_from_ua(&ua));
-    if detected.is_none() {
-        // 诊断：未识别的调用方打印 UA，便于扩充指纹规则
-        if ua.is_empty() {
-            log::debug!("agent 指纹：请求未携带 User-Agent 头（originator 未命中），视为未知来源");
+    // Qoder（Electron 主进程 Node fetch）：UA 为裸 undici（无产品标识），
+    // 携带自研 session-id 头；裸 undici + session-id 组合按 Qoder 归类
+    let detected = detected.or_else(|| {
+        if ua.trim() == "undici" && headers.contains_key("session-id") {
+            Some("qoder".into())
         } else {
-            log::debug!("agent 指纹：未识别的 User-Agent: {}", ua);
+            None
+        }
+    });
+    if detected.is_none() {
+        // 诊断：未识别的调用方打印 UA（info 级，便于扩充指纹规则），便于排查来源缺失
+        if ua.is_empty() {
+            log::info!("agent 指纹：请求未携带 User-Agent 头（originator 未命中），视为未知来源");
+        } else {
+            log::info!("agent 指纹：未识别的 User-Agent: {}", ua);
         }
     }
     detected

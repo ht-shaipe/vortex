@@ -58,3 +58,5 @@ pub mod maintenance;
 pub mod agents;
 /// 对话控制端点
 pub mod chat;
+/// HTTPS 自定义证书与域名绑定检测端点
+pub mod tls;

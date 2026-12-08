@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::agent_integrations::{
+use crate::agent_integrations::{ DetectContext,
     AgentAdapter, AgentKind, ConfigPreview, ConfigResult, DetectedAgent,
     FileChange, FileOperation, RestoreResult, VortexConfigStatus, VortexGatewayConfig,
 };
@@ -25,7 +25,7 @@ impl ClaudeCodeAdapter {
 
     /// 获取 Claude Code 配置目录
     fn get_claude_home(home: &Path) -> PathBuf {
-        detect::resolve_agent_home("CLAUDE_HOME", ".claude").unwrap_or_else(|| home.join(".claude"))
+        detect::resolve_agent_home("CLAUDE_HOME", home, ".claude")
     }
 
     /// 检查 Vortex 提供方是否已配置
@@ -72,7 +72,8 @@ impl AgentAdapter for ClaudeCodeAdapter {
         AgentKind::ClaudeCode
     }
 
-    fn detect(&self, home: &Path) -> Result<DetectedAgent, String> {
+    fn detect(&self, ctx: &DetectContext) -> Result<DetectedAgent, String> {
+        let home = &ctx.home;
         // 检测 claude 可执行文件
         let install_path = detect::find_in_path("claude");
         let installed = install_path.is_some();

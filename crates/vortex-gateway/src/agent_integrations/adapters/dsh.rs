@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::agent_integrations::{
+use crate::agent_integrations::{ DetectContext,
     AgentAdapter, AgentKind, ConfigPreview, ConfigResult, DetectedAgent,
     FileChange, FileOperation, RestoreResult, VortexConfigStatus, VortexGatewayConfig,
 };
@@ -23,7 +23,7 @@ impl DshAdapter {
 
     /// 获取 DSH 配置目录
     fn get_dsh_home(home: &Path) -> PathBuf {
-        detect::resolve_agent_home("DSH_HOME", ".dsh").unwrap_or_else(|| home.join(".dsh"))
+        detect::resolve_agent_home("DSH_HOME", home, ".dsh")
     }
 
     /// 检查 Vortex 提供方是否已配置
@@ -75,7 +75,8 @@ impl AgentAdapter for DshAdapter {
         AgentKind::Dsh
     }
 
-    fn detect(&self, home: &Path) -> Result<DetectedAgent, String> {
+    fn detect(&self, ctx: &DetectContext) -> Result<DetectedAgent, String> {
+        let home = &ctx.home;
         // 检测 dsh 可执行文件
         let install_path = detect::find_in_path("dsh");
         let installed = install_path.is_some();

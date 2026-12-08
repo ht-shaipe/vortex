@@ -41,8 +41,11 @@
             <span class="url-label w-90px shrink-0 text-12px font-medium text-ink-3">HTTPS 地址</span>
             <CopyableBlock :text="`${httpsBase}/v1`" variant="inline">{{ httpsBase }}/v1</CopyableBlock>
           </div>
-          <div v-if="httpsBase" class="text-12px text-ink-4 leading-[1.6] mb-12px">
+          <div v-if="httpsBase && !httpsDomain" class="text-12px text-ink-4 leading-[1.6] mb-12px">
             提示：部分 CLI 工具不读系统钥匙串，填 HTTPS 地址可能报 TLS 校验失败（如 <code class="font-mono">MODEL_TLS_VALIDATION_FAILED</code>）。此时请改用上方 HTTP 地址，或将 Node.js 工具的环境变量 <code class="font-mono">NODE_EXTRA_CA_CERTS</code> 指向 <code class="font-mono">~/Library/Application Support/vortex/tls/ca.pem</code>。
+          </div>
+          <div v-if="httpsBase && httpsDomain" class="text-12px text-ink-4 leading-[1.6] mb-12px">
+            当前使用自定义证书（<code class="font-mono">{{ httpsDomain }}</code>），该 HTTPS 地址为公共 CA 签发，客户端无需额外证书配置即可直接使用。
           </div>
           <div class="url-row flex items-center gap-12px mb-8px">
             <span class="url-label w-90px shrink-0 text-12px font-medium text-ink-3">访问令牌</span>
@@ -184,16 +187,26 @@ import { gatewayBase } from '@/lib/gateway'
 // 网关双协议地址：HTTP 恒可用；HTTPS 仅在开启 TLS 后有值
 const httpBase = ref(`http://localhost:10168`)
 const httpsBase = ref('')
-const openaiBaseUrl = computed(() => `${gatewayBase()}/v1`)
-const anthropicBaseUrl = computed(() => `${gatewayBase()}/anthropic/v1`)
+// 外部证书对应的接入域名（空 = 自签模式，按 localhost 展示）
+const httpsDomain = ref('')
+const openaiBaseUrl = computed(() =>
+  httpsDomain.value && httpsBase.value ? `${httpsBase.value}/v1` : `${gatewayBase()}/v1`,
+)
+const anthropicBaseUrl = computed(() =>
+  httpsDomain.value && httpsBase.value ? `${httpsBase.value}/anthropic/v1` : `${gatewayBase()}/anthropic/v1`,
+)
 
-/** 从健康检查读取端口信息，组装 HTTP / HTTPS 展示地址。 */
+/** 从健康检查读取端口信息，组装 HTTP / HTTPS 展示地址（配置接入域名后 host 用域名）。 */
 async function loadGatewayAddrs() {
   try {
     const res = await fetch(`${gatewayBase()}/api/health`)
     const data = await res.json()
-    if (data.http_port) httpBase.value = `http://localhost:${data.http_port}`
-    httpsBase.value = data.https_port ? `https://localhost:${data.https_port}` : ''
+    httpsDomain.value = data.https_domain || ''
+    const host = httpsDomain.value || 'localhost'
+    if (data.http_port) httpBase.value = `http://${host}:${data.http_port}`
+    httpsBase.value = data.https_port
+      ? `https://${host}:${data.https_port}`
+      : ''
   } catch {
     /* 后端未就绪时保持默认 */
   }
