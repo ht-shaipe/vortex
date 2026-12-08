@@ -1,6 +1,6 @@
 {
   "productName": "Vortex",
-  "version": "0.1.56",
+  "version": "0.1.57",
   "identifier": "com.vortex.gateway",
   "build": {
     "beforeDevCommand": "bun run dev",
