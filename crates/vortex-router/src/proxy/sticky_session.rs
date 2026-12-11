@@ -33,6 +33,14 @@ impl StickySessionManager {
         }
     }
 
+    /// 清空全部粘性会话绑定（远程运维指令清缓存用）。
+    ///
+    /// 会话绑定是易失性路由状态，清除后受影响会话的下一次请求重新
+    /// 走动态路由选择，不影响持久化数据。
+    pub fn reset(&self) {
+        self.sessions.write().clear();
+    }
+
     /// 获取会话当前绑定的模型（若未过期）
     pub fn get(&self, session_id: &str) -> Option<(String, String, Option<String>)> {
         let sessions = self.sessions.read();

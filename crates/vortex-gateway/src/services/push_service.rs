@@ -8,21 +8,25 @@
 //!   本服务解析为 [`PushEvent`] 经 `broadcast` 通道分发；
 //!   桌面端由 src-tauri 订阅该通道并 emit 给前端（`hub-push` 事件），
 //!   Web 模式无 Tauri 事件层，前端保留 5 分钟轮询兜底。
+//! - **任务下发**：`TaskAssign`（含 `HelloAck.pending_tasks` 重连补发）按
+//!   task_type 分发执行（见 [`super::task_executor`]）：
+//!   确认回执 `TaskAck`（cor_task → 2 已确认）→ `TaskProgress`（3 执行中）
+//!   → 终态 `TaskProgress`（4 成功 / 5 失败）；`TaskCancel` 置取消标志，
+//!   停止执行并跳过终态上报（服务端已在下发取消前把任务置为取消终态）。
+//!   升级（1）/检查更新（4）网关无此能力，直接上报失败并注明原因。
 //!
 //! 重连策略：断流/连接失败按指数退避（5s 起、封顶 5 分钟、加抖动），
 //! 流成功建立后重置退避；`HelloAck.success=false`（握手被拒）按契约断流走退避。
-//! 任务类下行（`TaskAssign`/`TaskCancel`/`HelloAck.pending_tasks` 补发清单）
-//! 暂不执行：`TaskAssign` 一律回拒绝回执 `TaskAck`，避免 hub 投递器按超时
-//! 反复重投直至次数耗尽（升级类任务已并入 `TaskAssign(task_type=1)`，
-//! 独立 `Upgrade` 消息已从协议废弃）。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use channel_client::channel::{
     client_message::Payload as ClientPayload, server_message::Payload as ServerPayload,
     ClientMessage, DeviceInfo, Hello, Heartbeat, PushMessage, ServerMessage, TaskAck, TaskAssign,
+    TaskProgress,
 };
 use channel_client::{ChannelClient, ChannelClientConfig, ChannelError};
 use serde::Serialize;
@@ -30,6 +34,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
 use vortex_store::db;
+
+use super::task_executor::TaskExecutor;
 
 /// 默认 hub gRPC 地址：公网域名 + TLS（证书由服务端反代终结，
 /// 客户端信任系统根证书零配置），与 geo-pet 连 `https://geo.htui.cc` 同款；
@@ -46,6 +52,22 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 const APP_KEY: &str = "vortex";
 /// 无业务语义的默认消息类型（不映射为前端 kind）。
 const DEFAULT_MESSAGE_TYPE: &str = "notify";
+
+/// `TaskProgress.status` 上报值（对齐 core `cor_task` 状态机：3 执行中 / 4 成功 / 5 失败）。
+const TASK_STATUS_RUNNING: i32 = 3;
+const TASK_STATUS_SUCCESS: i32 = 4;
+const TASK_STATUS_FAILED: i32 = 5;
+
+/// 进行中任务的取消标志注册表（连接会话级，重连即重建）。
+///
+/// `task_id → 取消标志`；执行器执行前后检查标志，收到 `TaskCancel`
+/// 置 true 后放弃执行 / 跳过终态上报。
+type CancelRegistry = Arc<Mutex<HashMap<i64, Arc<AtomicBool>>>>;
+
+/// 新建空取消注册表（每条连接一份）。
+fn cancel_registry() -> CancelRegistry {
+    Arc::new(Mutex::new(HashMap::new()))
+}
 
 /// 推送给前端的事件（下行 `Push` 消息的投影）。
 ///
@@ -216,11 +238,13 @@ fn normalize_endpoint(endpoint: &str) -> String {
 /// 在 `start_api_server` 的 actix 运行时 spawn；`enabled=false` 时直接返回。
 /// # 参数
 /// - `cfg`：推送连接配置
+/// - `executor`：hub 下发任务执行器（CONFIG/COMMAND 任务）
 /// - `tx`：推送事件广播发送端（AppState.push_events）
 /// - `history`：最近推送内存缓冲（AppState.push_history）
 /// - `connected`：连接状态标志（AppState.push_connected）
 pub async fn run_push_loop(
     cfg: PushConfig,
+    executor: Arc<dyn TaskExecutor>,
     tx: PushEventTx,
     history: PushHistory,
     connected: PushConnected,
@@ -241,7 +265,7 @@ pub async fn run_push_loop(
     loop {
         // 每轮新建出站通道：旧 ReceiverStream 已随上一条流消费，不可复用
         let (out_tx, out_rx) = mpsc::channel::<ClientMessage>(32);
-        match connect_and_stream(&endpoint, &token, &cfg.install_id, out_tx, out_rx, &tx, &history, &connected, &mut backoff).await {
+        match connect_and_stream(&endpoint, &token, &cfg.install_id, &executor, out_tx, out_rx, &tx, &history, &connected, &mut backoff).await {
             Ok(()) => {
                 // 服务端主动断流（如重启/维护）：视为一次断线，走退避重连
                 // （backoff 已在流建立成功时重置，稳定长连接断开后立即从最小退避开始）
@@ -268,6 +292,7 @@ async fn connect_and_stream(
     endpoint: &str,
     token: &str,
     install_id: &str,
+    executor: &Arc<dyn TaskExecutor>,
     out_tx: mpsc::Sender<ClientMessage>,
     out_rx: mpsc::Receiver<ClientMessage>,
     tx: &PushEventTx,
@@ -335,12 +360,15 @@ async fn connect_and_stream(
     let mut ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
     ticker.tick().await; // 跳过首次立即触发
 
+    // 取消标志注册表（连接会话级）：断流重连即丢弃，进行中任务随旧流终止
+    let cancels = cancel_registry();
+
     // 收发循环
     loop {
         tokio::select! {
             msg = inbound.message() => match msg {
                 Ok(Some(msg)) => {
-                    if !handle_message(&out_tx, tx, history, connected, msg).await {
+                    if !handle_message(&out_tx, executor, &cancels, tx, history, connected, msg).await {
                         // 握手被拒（HelloAck.success=false）：按契约关闭流，退避重连
                         break Err("握手被拒（HelloAck.success=false）".to_string());
                     }
@@ -391,11 +419,15 @@ fn jitter_ratio() -> f64 {
         / 1000.0
 }
 
-/// 处理单条下行消息：仅 `Push` 转换分发（广播 + 历史缓冲），握手应答决定会话去留。
+/// 处理单条下行消息：`Push` 转换分发（广播 + 历史缓冲），握手应答决定会话
+/// 去留；`TaskAssign`（含 `HelloAck.pending_tasks` 补发清单）确认回执后按
+/// task_type 分发执行（CONFIG/COMMAND 经 [`TaskExecutor`]，其余类型上报
+/// 「网关不支持该任务类型」失败）；`TaskCancel` 置取消标志中断进行中任务。
 /// 返回 false 表示会话应终止（握手被拒），由调用方断流重连。
-/// `TaskAssign`（含 `HelloAck.pending_tasks` 补发清单）暂不执行，一律回拒绝回执。
 async fn handle_message(
     out_tx: &mpsc::Sender<ClientMessage>,
+    executor: &Arc<dyn TaskExecutor>,
+    cancels: &CancelRegistry,
     tx: &PushEventTx,
     history: &PushHistory,
     connected: &PushConnected,
@@ -407,14 +439,14 @@ async fn handle_message(
                 // 服务端确认会话：对外暴露「已连接」（对齐 geo-pet hello-ack 状态上报）
                 connected.store(true, Ordering::Relaxed);
                 log::info!("[push] hub 握手成功（在线统计生效）");
-                // 重连补发清单：任务已随握手应答标记已投递，同样拒绝避免超时重投
+                // 重连补发清单：任务已随握手应答标记已投递，逐条确认并执行
                 if !ack.pending_tasks.is_empty() {
                     log::info!(
-                        "[push] 重连补发任务 {} 个（暂不执行，回拒绝回执）",
+                        "[push] 重连补发任务 {} 个（确认后执行）",
                         ack.pending_tasks.len()
                     );
-                    for task in &ack.pending_tasks {
-                        reject_task(out_tx, task).await;
+                    for task in ack.pending_tasks {
+                        handle_task_assign(out_tx, executor, cancels, task).await;
                     }
                 }
             } else {
@@ -438,39 +470,165 @@ async fn handle_message(
             true
         }
         Some(ServerPayload::TaskAssign(task)) => {
-            log::debug!(
-                "[push] 收到任务下发（暂不执行，回拒绝回执）: id={} type={} attempt={}",
+            log::info!(
+                "[push] 收到任务下发: id={} type={} attempt={}",
                 task.task_id,
                 task_type_name(task.task_type),
                 task.attempt
             );
-            reject_task(out_tx, &task).await;
+            handle_task_assign(out_tx, executor, cancels, task).await;
             true
         }
         Some(ServerPayload::TaskCancel(cancel)) => {
-            log::debug!("[push] 收到任务取消（暂不消费）: id={}", cancel.task_id);
+            log::info!("[push] 收到任务取消: id={}", cancel.task_id);
+            handle_task_cancel(cancels, cancel.task_id);
             true
         }
         None => true,
     }
 }
 
-/// 回拒绝任务回执（vortex 暂不支持任务执行）。
+/// 任务下发统一入口（实时下发与重连补发同路径）：
+/// 先回确认回执（cor_task → 2 已确认），再按 task_type 分发——
+/// - 2 配置下发 / 3 指令：异步执行（不阻塞收发循环），执行流见
+///   [`spawn_task_execution`]（执行中 → 成功/失败）；
+/// - 1 升级 / 4 检查更新 / 0 未指定：网关无此能力，直接上报失败并注明原因。
+async fn handle_task_assign(
+    out_tx: &mpsc::Sender<ClientMessage>,
+    executor: &Arc<dyn TaskExecutor>,
+    cancels: &CancelRegistry,
+    task: TaskAssign,
+) {
+    // 确认回执：幂等键 task_id + attempt 需与服务端投递记录一致才生效，
+    // 故原样回填 TaskAssign.attempt；hub 侧 on_task_ack 收到后终止投递重试。
+    ack_task(out_tx, &task, true, "已确认").await;
+    match task.task_type {
+        // 协议契约：2 配置下发 / 3 指令
+        2 | 3 => spawn_task_execution(out_tx.clone(), executor.clone(), cancels.clone(), task),
+        // 1 升级 / 4 检查更新 / 0 未指定及其它未知类型
+        _ => {
+            send_progress(out_tx, task.task_id, TASK_STATUS_FAILED, "网关不支持该任务类型").await;
+        }
+    }
+}
+
+/// 异步执行 CONFIG/COMMAND 任务：执行中上报 → 执行 → 终态上报。
 ///
-/// 幂等键 `task_id + attempt` 需与服务端投递记录一致才生效，
-/// 故原样回填 [`TaskAssign::attempt`]；回执后 hub 侧 `on_task_ack`
-/// 收到 `success=false` 终止该任务投递，不再按超时重投。
-async fn reject_task(out_tx: &mpsc::Sender<ClientMessage>, task: &TaskAssign) {
+/// 执行经 `spawn_blocking`（内部含阻塞 SQLite I/O），不阻塞推送收发循环；
+/// 全程检查取消标志：执行前已取消则跳过执行，执行后取消则放弃终态上报
+/// （服务端在下发 `TaskCancel` 前已把任务置为取消终态，后续回报会被
+/// core 终态保护幂等忽略，客户端无需也无法再上报）。
+fn spawn_task_execution(
+    out_tx: mpsc::Sender<ClientMessage>,
+    executor: Arc<dyn TaskExecutor>,
+    cancels: CancelRegistry,
+    task: TaskAssign,
+) {
+    // 登记取消标志：已被预置取消（TaskCancel 先于执行登记到达）则沿用该标志
+    let flag = {
+        let mut map = cancels.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(task.task_id)
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone()
+    };
+    let task_id = task.task_id;
+    let task_type = task.task_type;
+    let payload = task.payload;
+    tokio::spawn(async move {
+        // 上报执行中（cor_task: 2 已确认 → 3 执行中）
+        send_progress(&out_tx, task_id, TASK_STATUS_RUNNING, "").await;
+        // 执行（阻塞段移至阻塞线程池）
+        let exec_flag = flag.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            // 执行前已被取消：不再执行
+            if exec_flag.load(Ordering::Relaxed) {
+                return Ok(String::new());
+            }
+            executor.execute(task_type, &payload)
+        })
+        .await;
+        // 执行完成：注销取消标志（可能已被 TaskCancel 提前移除，无副作用）
+        {
+            let mut map = cancels.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&task_id);
+        }
+        // 已取消：放弃终态上报（服务端已置取消终态）
+        if flag.load(Ordering::Relaxed) {
+            log::info!("[push] 任务 {task_id} 已取消，跳过终态上报");
+            return;
+        }
+        match result {
+            Ok(Ok(message)) => {
+                log::info!("[push] 任务 {task_id} 执行成功: {message}");
+                send_progress(&out_tx, task_id, TASK_STATUS_SUCCESS, &message).await;
+            }
+            Ok(Err(err)) => {
+                log::warn!("[push] 任务 {task_id} 执行失败: {err}");
+                send_progress(&out_tx, task_id, TASK_STATUS_FAILED, &err).await;
+            }
+            Err(e) => {
+                log::error!("[push] 任务 {task_id} 执行线程异常: {e}");
+                send_progress(&out_tx, task_id, TASK_STATUS_FAILED, &format!("执行线程异常: {e}")).await;
+            }
+        }
+    });
+}
+
+/// 任务取消：置取消标志中断进行中任务。
+///
+/// core 侧约束：服务端在下发 `TaskCancel` 前已把 `cor_task` 置为取消
+/// （仅 0 待发/1 已发 可取消，取消为终态），客户端停止执行即可，
+/// 无需也无法再上报状态（后续回报被终态保护幂等忽略）。
+fn handle_task_cancel(cancels: &CancelRegistry, task_id: i64) {
+    let mut map = cancels.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get_mut(&task_id) {
+        // 执行中：置标志，执行侧检测后放弃终态上报
+        Some(flag) => {
+            flag.store(true, Ordering::Relaxed);
+        }
+        // 尚未登记执行（下发与取消竞态）：预置取消标志，执行登记时沿用
+        None => {
+            map.insert(task_id, Arc::new(AtomicBool::new(true)));
+        }
+    }
+}
+
+/// 回任务回执（幂等键 `task_id + attempt` 需与服务端投递记录一致才生效）。
+async fn ack_task(
+    out_tx: &mpsc::Sender<ClientMessage>,
+    task: &TaskAssign,
+    success: bool,
+    message: &str,
+) {
     let ack = ClientMessage {
         payload: Some(ClientPayload::TaskAck(TaskAck {
             task_id: task.task_id,
             attempt: task.attempt,
-            success: false,
-            message: "vortex 暂不支持任务执行".to_string(),
+            success,
+            message: message.to_string(),
         })),
     };
     if out_tx.send(ack).await.is_err() {
-        log::debug!("[push] 任务 {} 拒绝回执发送失败（流已关闭）", task.task_id);
+        log::debug!("[push] 任务 {} 回执发送失败（流已关闭）", task.task_id);
+    }
+}
+
+/// 上报任务执行进度/结果（`cor_task.status` 推进：3 执行中 / 4 成功 / 5 失败）。
+async fn send_progress(
+    out_tx: &mpsc::Sender<ClientMessage>,
+    task_id: i64,
+    status: i32,
+    result: &str,
+) {
+    let msg = ClientMessage {
+        payload: Some(ClientPayload::TaskProgress(TaskProgress {
+            task_id,
+            status,
+            result: result.to_string(),
+        })),
+    };
+    if out_tx.send(msg).await.is_err() {
+        log::debug!("[push] 任务 {task_id} 进度上报发送失败（流已关闭）");
     }
 }
 
@@ -622,7 +780,37 @@ fn format_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use channel_client::channel::HelloAck;
+    use channel_client::channel::{HelloAck, TaskCancel};
+
+    /// 假执行器：payload 含 "boom" 时失败，含 "slow" 时延时 300ms（取消测试用），
+    /// 其余返回 "executed type=<n>"。
+    struct FakeExecutor;
+
+    impl TaskExecutor for FakeExecutor {
+        fn execute(&self, task_type: i32, payload: &str) -> Result<String, String> {
+            if payload.contains("boom") {
+                Err(format!("执行失败: {payload}"))
+            } else if payload.contains("slow") {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                Ok("slow done".to_string())
+            } else {
+                Ok(format!("executed type={task_type}"))
+            }
+        }
+    }
+
+    /// 测试环境：假执行器 + 空取消注册表。
+    fn test_env() -> (Arc<dyn TaskExecutor>, CancelRegistry) {
+        (Arc::new(FakeExecutor), cancel_registry())
+    }
+
+    /// 带超时的上行消息接收（防止断言失败时测试挂死）。
+    async fn recv_timeout(rx: &mut mpsc::Receiver<ClientMessage>) -> ClientMessage {
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("等待上行消息超时")
+            .expect("通道已关闭")
+    }
 
     fn push_message(message_type: &str, payload: &str) -> PushMessage {
         PushMessage {
@@ -701,6 +889,7 @@ mod tests {
         let (tx, mut rx) = broadcast::channel::<PushEvent>(4);
         let history = push_history();
         let connected = push_connected();
+        let (executor, cancels) = test_env();
         let (out_tx, _out_rx) = mpsc::channel::<ClientMessage>(4);
         let msg = ServerMessage {
             payload: Some(ServerPayload::Push(push_message(
@@ -708,7 +897,7 @@ mod tests {
                 r#"{"title":"新活动","body":"正文"}"#,
             ))),
         };
-        assert!(handle_message(&out_tx, &tx, &history, &connected, msg).await);
+        assert!(handle_message(&out_tx, &executor, &cancels, &tx, &history, &connected, msg).await);
         // 业务推送不改变连接状态（连接状态只由 HelloAck 驱动）
         assert!(!connected.load(Ordering::Relaxed));
         let ev = rx.try_recv().unwrap();
@@ -721,30 +910,151 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn task_assign_rejected_with_ack() {
+    async fn task_assign_config_flow_ack_running_success() {
         let (tx, _rx) = broadcast::channel::<PushEvent>(4);
         let history = push_history();
         let connected = push_connected();
-        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(4);
+        let (executor, cancels) = test_env();
+        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(8);
         let msg = ServerMessage {
             payload: Some(ServerPayload::TaskAssign(TaskAssign {
                 task_id: 9,
-                task_type: 1,
+                task_type: 2,
                 attempt: 2,
-                payload: "{}".into(),
+                payload: r#"{"settings":{"compressionLevel":"none"}}"#.into(),
             })),
         };
-        assert!(handle_message(&out_tx, &tx, &history, &connected, msg).await);
-        // 未执行的任务回拒绝回执：幂等键 task_id + attempt 原样回填
-        let ack = out_rx.recv().await.unwrap();
+        assert!(handle_message(&out_tx, &executor, &cancels, &tx, &history, &connected, msg).await);
+        // 1) 确认回执：幂等键 task_id + attempt 原样回填（cor_task → 2 已确认）
+        let ack = recv_timeout(&mut out_rx).await;
         match ack.payload {
-            Some(ClientPayload::TaskAck(ack)) => {
-                assert_eq!(ack.task_id, 9);
-                assert_eq!(ack.attempt, 2);
-                assert!(!ack.success);
+            Some(ClientPayload::TaskAck(a)) => {
+                assert_eq!(a.task_id, 9);
+                assert_eq!(a.attempt, 2);
+                assert!(a.success);
             }
             other => panic!("unexpected payload: {other:?}"),
         }
+        // 2) 执行中上报（cor_task → 3 执行中）
+        let running = recv_timeout(&mut out_rx).await;
+        match running.payload {
+            Some(ClientPayload::TaskProgress(p)) => {
+                assert_eq!(p.task_id, 9);
+                assert_eq!(p.status, TASK_STATUS_RUNNING);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        // 3) 成功终态（cor_task → 4 成功，result 落执行结果）
+        let done = recv_timeout(&mut out_rx).await;
+        match done.payload {
+            Some(ClientPayload::TaskProgress(p)) => {
+                assert_eq!(p.task_id, 9);
+                assert_eq!(p.status, TASK_STATUS_SUCCESS);
+                assert!(p.result.contains("executed type=2"), "result={}", p.result);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        assert!(out_rx.try_recv().is_err(), "不应有多余消息");
+        // 取消注册表执行完成后应清空
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn task_assign_command_failure_reports_failed() {
+        let (tx, _rx) = broadcast::channel::<PushEvent>(4);
+        let history = push_history();
+        let connected = push_connected();
+        let (executor, cancels) = test_env();
+        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(8);
+        let msg = ServerMessage {
+            payload: Some(ServerPayload::TaskAssign(TaskAssign {
+                task_id: 30,
+                task_type: 3,
+                attempt: 1,
+                payload: "boom".into(),
+            })),
+        };
+        assert!(handle_message(&out_tx, &executor, &cancels, &tx, &history, &connected, msg).await);
+        let _ack = recv_timeout(&mut out_rx).await;
+        let _running = recv_timeout(&mut out_rx).await;
+        // 执行失败：终态 5 + 错误信息
+        let done = recv_timeout(&mut out_rx).await;
+        match done.payload {
+            Some(ClientPayload::TaskProgress(p)) => {
+                assert_eq!(p.task_id, 30);
+                assert_eq!(p.status, TASK_STATUS_FAILED);
+                assert!(p.result.contains("执行失败"), "result={}", p.result);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn task_assign_unsupported_types_report_failure() {
+        let (tx, _rx) = broadcast::channel::<PushEvent>(4);
+        let history = push_history();
+        let connected = push_connected();
+        let (executor, cancels) = test_env();
+        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(8);
+        // 升级（1）与检查更新（4）：确认回执后直接上报失败（无执行中帧）
+        for (task_id, task_type) in [(41i64, 1i32), (42, 4), (43, 0)] {
+            let msg = ServerMessage {
+                payload: Some(ServerPayload::TaskAssign(TaskAssign {
+                    task_id,
+                    task_type,
+                    attempt: 1,
+                    payload: "{}".into(),
+                })),
+            };
+            assert!(handle_message(&out_tx, &executor, &cancels, &tx, &history, &connected, msg).await);
+            let ack = recv_timeout(&mut out_rx).await;
+            match ack.payload {
+                Some(ClientPayload::TaskAck(a)) => {
+                    assert_eq!(a.task_id, task_id);
+                    assert!(a.success, "不支持类型也应先确认收到");
+                }
+                other => panic!("unexpected payload: {other:?}"),
+            }
+            let done = recv_timeout(&mut out_rx).await;
+            match done.payload {
+                Some(ClientPayload::TaskProgress(p)) => {
+                    assert_eq!(p.task_id, task_id);
+                    assert_eq!(p.status, TASK_STATUS_FAILED);
+                    assert_eq!(p.result, "网关不支持该任务类型");
+                }
+                other => panic!("unexpected payload: {other:?}"),
+            }
+        }
+        assert!(out_rx.try_recv().is_err(), "不应有多余消息");
+    }
+
+    #[tokio::test]
+    async fn task_cancel_interrupts_running_task() {
+        let (tx, _rx) = broadcast::channel::<PushEvent>(4);
+        let history = push_history();
+        let connected = push_connected();
+        let (executor, cancels) = test_env();
+        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(8);
+        // 慢任务（300ms）：给取消留出窗口
+        let msg = ServerMessage {
+            payload: Some(ServerPayload::TaskAssign(TaskAssign {
+                task_id: 21,
+                task_type: 3,
+                attempt: 1,
+                payload: "slow".into(),
+            })),
+        };
+        assert!(handle_message(&out_tx, &executor, &cancels, &tx, &history, &connected, msg).await);
+        let _ack = recv_timeout(&mut out_rx).await;
+        let _running = recv_timeout(&mut out_rx).await;
+        // 执行中取消：置取消标志，执行侧放弃终态上报
+        let cancel = ServerMessage {
+            payload: Some(ServerPayload::TaskCancel(TaskCancel { task_id: 21 })),
+        };
+        assert!(handle_message(&out_tx, &executor, &cancels, &tx, &history, &connected, cancel).await);
+        // 足够执行线程走完 300ms 延时后，确认无终态上报
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(out_rx.try_recv().is_err(), "取消后不应再上报终态");
     }
 
     #[test]
@@ -762,6 +1072,7 @@ mod tests {
         let (tx, _rx) = broadcast::channel::<PushEvent>(4);
         let history = push_history();
         let connected = push_connected();
+        let (executor, cancels) = test_env();
         let (out_tx, _out_rx) = mpsc::channel::<ClientMessage>(4);
         let ack = HelloAck {
             success: false,
@@ -773,7 +1084,7 @@ mod tests {
             payload: Some(ServerPayload::HelloAck(ack)),
         };
         // 握手被拒：会话终止，连接状态保持 false
-        assert!(!handle_message(&out_tx, &tx, &history, &connected, msg).await);
+        assert!(!handle_message(&out_tx, &executor, &cancels, &tx, &history, &connected, msg).await);
         assert!(!connected.load(Ordering::Relaxed));
 
         let ok = ServerMessage {
@@ -790,28 +1101,31 @@ mod tests {
             })),
         };
         // 握手成功：会话继续，连接状态置 true
-        assert!(handle_message(&out_tx, &tx, &history, &connected, ok).await);
+        assert!(handle_message(&out_tx, &executor, &cancels, &tx, &history, &connected, ok).await);
         assert!(connected.load(Ordering::Relaxed));
     }
 
     #[tokio::test]
-    async fn hello_ack_pending_tasks_rejected() {
+    async fn hello_ack_pending_tasks_execute() {
         let (tx, _rx) = broadcast::channel::<PushEvent>(4);
         let history = push_history();
         let connected = push_connected();
-        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(4);
+        let (executor, cancels) = test_env();
+        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(16);
         let msg = ServerMessage {
             payload: Some(ServerPayload::HelloAck(HelloAck {
                 success: true,
                 message: String::new(),
                 server_time: 0,
                 pending_tasks: vec![
+                    // 配置任务：确认 → 执行中 → 成功（spawned，与下一条消息交错）
                     TaskAssign {
                         task_id: 11,
                         task_type: 2,
                         attempt: 1,
-                        payload: String::new(),
+                        payload: "{}".into(),
                     },
+                    // 不支持类型（检查更新）：确认 → 失败（同步发送）
                     TaskAssign {
                         task_id: 12,
                         task_type: 4,
@@ -821,22 +1135,60 @@ mod tests {
                 ],
             })),
         };
-        assert!(handle_message(&out_tx, &tx, &history, &connected, msg).await);
-        // 补发清单逐条拒绝，attempt 与服务端投递记录一致
-        for (idx, (expected_id, expected_attempt)) in
-            [(11i64, 1i32), (12, 3)].into_iter().enumerate()
-        {
-            let ack = out_rx.recv().await.unwrap();
-            match ack.payload {
-                Some(ClientPayload::TaskAck(ack)) => {
-                    assert_eq!(ack.task_id, expected_id, "第 {} 条补发任务", idx + 1);
-                    assert_eq!(ack.attempt, expected_attempt);
-                    assert!(!ack.success);
-                }
-                other => panic!("unexpected payload: {other:?}"),
-            }
+        assert!(handle_message(&out_tx, &executor, &cancels, &tx, &history, &connected, msg).await);
+        // 收齐 5 条上行消息（2 确认 + 执行中/成功 + 失败）
+        let mut frames = Vec::new();
+        for _ in 0..5 {
+            frames.push(recv_timeout(&mut out_rx).await);
         }
-        assert!(out_rx.try_recv().is_err(), "不应有多余回执");
+        assert!(out_rx.try_recv().is_err(), "不应有多余消息");
+        // 首条必为任务 11 的确认（先于 spawn 与任务 12 的处理发送）
+        match frames.remove(0).payload {
+            Some(ClientPayload::TaskAck(a)) => {
+                assert_eq!(a.task_id, 11);
+                assert_eq!(a.attempt, 1);
+                assert!(a.success);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        // 按任务分组校验各自顺序（跨任务交错顺序不保证）
+        frames.sort_by_key(|f| match &f.payload {
+            Some(ClientPayload::TaskAck(a)) => a.task_id,
+            Some(ClientPayload::TaskProgress(p)) => p.task_id,
+            _ => 0,
+        });
+        let mut it = frames.into_iter();
+        match it.next().unwrap().payload {
+            Some(ClientPayload::TaskProgress(p)) => {
+                assert_eq!(p.task_id, 11);
+                assert_eq!(p.status, TASK_STATUS_RUNNING);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        match it.next().unwrap().payload {
+            Some(ClientPayload::TaskProgress(p)) => {
+                assert_eq!(p.task_id, 11);
+                assert_eq!(p.status, TASK_STATUS_SUCCESS);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        match it.next().unwrap().payload {
+            Some(ClientPayload::TaskAck(a)) => {
+                assert_eq!(a.task_id, 12);
+                assert_eq!(a.attempt, 3);
+                assert!(a.success);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        match it.next().unwrap().payload {
+            Some(ClientPayload::TaskProgress(p)) => {
+                assert_eq!(p.task_id, 12);
+                assert_eq!(p.status, TASK_STATUS_FAILED);
+                assert_eq!(p.result, "网关不支持该任务类型");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        assert!(it.next().is_none());
     }
 
     #[test]

@@ -26,10 +26,12 @@ struct StickyEntry {
 /// 终端粘性模型追踪器
 ///
 /// 线程安全：内部使用 Mutex 保护；条目数为终端数（通常 < 20），
-/// 无性能顾虑。
+/// 无性能顾虑。可克隆（Arc 共享同一份状态），供 AppState 与
+/// 远程任务执行器共享实例。
+#[derive(Clone)]
 pub struct AgentStickyTracker {
     /// agent 指纹 -> 最近成功绑定的模型
-    entries: Mutex<HashMap<String, StickyEntry>>,
+    entries: std::sync::Arc<Mutex<HashMap<String, StickyEntry>>>,
     /// 粘性有效期
     ttl: Duration,
 }
@@ -43,9 +45,17 @@ impl AgentStickyTracker {
     /// 以指定有效期创建追踪器
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            entries: std::sync::Arc::new(Mutex::new(HashMap::new())),
             ttl,
         }
+    }
+
+    /// 清空全部终端粘性绑定（远程运维指令清缓存用）。
+    ///
+    /// 粘性绑定为易失性路由状态，清除后 auto 路由短暂回到无粘性的
+    /// 动态选择，下一次成功请求即重建绑定，不影响持久化数据。
+    pub fn reset(&self) {
+        self.entries.lock().clear();
     }
 
     /// 读取某终端最近成功绑定的模型（过期返回 None）

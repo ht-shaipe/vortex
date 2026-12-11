@@ -17,9 +17,11 @@ const DEFAULT_TTL_SECS: u64 = 60;
 ///
 /// 线程安全：内部使用 parking_lot::Mutex 保护，条目规模为
 /// 模型数 × 智能体数（通常 < 100），无性能顾虑。
+/// 可克隆（Arc 共享同一份状态），供 AppState 与远程任务执行器共享实例。
+#[derive(Clone)]
 pub struct OccupancyTracker {
     /// (模型键, 智能体标识) -> 最近活跃时刻
-    active: parking_lot::Mutex<HashMap<(String, String), Instant>>,
+    active: std::sync::Arc<parking_lot::Mutex<HashMap<(String, String), Instant>>>,
     /// 活跃窗口时长
     ttl: Duration,
 }
@@ -33,9 +35,17 @@ impl OccupancyTracker {
     /// 以指定窗口时长创建追踪器
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
-            active: parking_lot::Mutex::new(HashMap::new()),
+            active: std::sync::Arc::new(parking_lot::Mutex::new(HashMap::new())),
             ttl,
         }
+    }
+
+    /// 清空全部活跃记录（远程运维指令清缓存用）。
+    ///
+    /// 占用记录是 TTL 内的易失性状态，清除后仅短暂失去「模型占用软避让」
+    /// 信息，下一次 touch 即重建，不影响持久化数据。
+    pub fn reset(&self) {
+        self.active.lock().clear();
     }
 
     /// 记录某智能体正在使用某模型（刷新活跃时间戳）

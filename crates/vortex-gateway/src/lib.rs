@@ -478,13 +478,18 @@ pub fn start_api_server(
 
             // 中央 hub 推送连接：channel.v1 双向流保活（在线统计）+ 下行 Push
             // 转发到 AppState.push_events（桌面端由 src-tauri emit 给前端）。
-            // 开关/地址来自设置与环境变量，改动需重启生效。
+            // 任务下发（TaskAssign）按 task_type 经 task_executor 执行：
+            // 配置下发/运维指令确认后异步执行并回报进度，升级/检查更新上报
+            // 不支持。开关/地址来自设置与环境变量，改动需重启生效。
             {
                 let push_cfg = services::push_service::resolve_push_config(&state.config, &state.db_pool);
+                let task_executor = std::sync::Arc::new(
+                    services::task_executor::GatewayTaskExecutor::from_state(&state),
+                );
                 let push_tx = state.push_events.clone();
                 let push_history = state.push_history.clone();
                 let push_connected = state.push_connected.clone();
-                actix_rt::spawn(services::push_service::run_push_loop(push_cfg, push_tx, push_history, push_connected));
+                actix_rt::spawn(services::push_service::run_push_loop(push_cfg, task_executor, push_tx, push_history, push_connected));
             }
 
             srv.await.expect("Server error");

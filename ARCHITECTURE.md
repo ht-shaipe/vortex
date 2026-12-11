@@ -348,6 +348,8 @@ pub struct ProviderDef {
 | `proxy_service` | `start_proxy` / `stop_proxy` | 代理服务器启停 |
 | `chat_service` | `mark_cancelled` / `take_cancelled` | 流式对话取消标记管理（跨命令共享） |
 | `agent_service` | `detect_agents` / `preview_config` / `apply_config` / `restore_config` / `list_backups` | 智能体检测、配置预览/应用/恢复、备份列表 |
+| `push_service` | `run_push_loop` / `resolve_push_config` / `recent_events` | 中央 hub channel 长连接（在线统计 + 活动推送 + 任务下发分发：TaskAssign 确认回执 → 按 task_type 执行 → TaskProgress 终态回报，TaskCancel 置取消标志中断执行） |
+| `task_executor` | `TaskExecutor` trait / `GatewayTaskExecutor` | hub 下发任务执行器：配置下发（settings 浅合并 + rateLimits upsert，单事务原子生效/失败回滚，提交后同步内存限流器）、运维指令（reload / clear-cache / status） |
 
 > `test_provider` 内部使用 `awc::Client`（非 `Send`），Tauri 命令通过 `spawn_blocking` + `actix_rt::Runtime` 调用，HTTP handler 在 actix runtime 中直接调用。同步 DB/文件操作在 HTTP handler 中通过 `spawn_blocking` 移至阻塞线程池。
 

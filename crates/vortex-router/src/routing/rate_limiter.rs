@@ -159,6 +159,21 @@ impl RateLimiter {
         }
     }
 
+    /// 清空全部用量计数窗口（保留已配置的限额 caps）。
+    ///
+    /// 供远程运维指令（清缓存）使用：当前窗口计数归零后立即恢复放行，
+    /// 限额配置本身不受影响。运行中的滑动窗口请求计数属于易失性缓存
+    /// 状态，清除只影响短时间内的限流精度，不会破坏任何持久化数据。
+    pub fn reset_usage(&self) {
+        let mut counters = self.counters.write();
+        for counter in counters.values_mut() {
+            counter.rpm_window.clear();
+            counter.rpd_window.clear();
+            counter.tpm_window.clear();
+            counter.tpd_window.clear();
+        }
+    }
+
     /// 获取某键的当前用量快照
     pub fn get_usage(&self, provider: &str, model: &str, connection_id: Option<&str>) -> Option<(usize, usize, i64, i64)> {
         let key = Self::make_key(provider, model, connection_id);
