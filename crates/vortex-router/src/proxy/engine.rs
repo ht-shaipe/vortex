@@ -112,12 +112,15 @@ impl ProxyEngine {
                 let level_str = tokio::task::spawn_blocking(move || -> String {
                     let Ok(conn) = vortex_store::db::core::get_conn(&pool) else { return "minimal".to_string() };
                     let val = vortex_store::db::settings::get(&conn, "settings", "general").unwrap_or(None);
+                    // 未显式配置时默认不压缩：压缩会改写 tool 输出/长文本，对 Codex 等
+                    // 编码代理是破坏性的（模型看不到文件内容 → 反复重读 → 空回复结束回合），
+                    // 必须由用户在设置里主动开启。
                     val.as_ref()
                         .and_then(|v| v.get("compressionLevel"))
                         .and_then(|v| v.as_str())
-                        .unwrap_or("minimal")
+                        .unwrap_or("none")
                         .to_string()
-                }).await.unwrap_or_else(|_| "minimal".to_string());
+                }).await.unwrap_or_else(|_| "none".to_string());
 
                 let level = match level_str.as_str() {
                     "none" => crate::proxy::prompt_compression::CompressionLevel::None,

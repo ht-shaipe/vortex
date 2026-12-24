@@ -79,6 +79,8 @@ impl BackupManager {
             AgentKind::Windsurf => "windsurf",
             AgentKind::Copilot => "copilot",
             AgentKind::Zed => "zed",
+            AgentKind::ZCode => "zcode",
+            AgentKind::CodeBuddy => "codebuddy",
         };
         format!("{}_{}", agent_str, timestamp)
     }

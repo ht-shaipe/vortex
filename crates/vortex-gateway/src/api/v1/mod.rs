@@ -55,6 +55,8 @@ pub fn detect_agent(headers: &HeaderMap) -> Option<String> {
         Some("qwen_code".into())
     } else if ua.contains("qoder") {
         Some("qoder".into())
+    } else if ua.contains("codebuddy") {
+        Some("codebuddy".into())
     } else if ua.contains("dsh") || ua.contains("deepseek") {
         Some("dsh".into())
     } else if ua.contains("codex") {
@@ -186,6 +188,10 @@ mod agent_tests {
             Some("claude_code".into())
         );
         assert_eq!(detect_with_ua("Zcode/2.3.0"), Some("zcode".into()));
+        assert_eq!(
+            detect_with_ua("CodeBuddy/1.2.3"),
+            Some("codebuddy".into())
+        );
     }
 }
 

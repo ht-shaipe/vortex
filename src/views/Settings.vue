@@ -76,7 +76,7 @@
           <div class="setting-row">
             <div>
               <div class="setting-label">Prompt 压缩级别</div>
-              <div class="setting-desc">在路由前压缩消息列表以减少 token 消耗，none=不压缩，minimal=去重+裁剪，aggressive=激进裁剪</div>
+              <div class="setting-desc">在路由前压缩消息列表以减少 token 消耗，none=不压缩，minimal=去重+截断超长文本，aggressive=额外裁剪工具输出（可能影响编码代理读取文件内容）</div>
             </div>
             <div class="radio-group">
               <button v-for="lv in compLevels" :key="lv.id" class="radio-option" :class="{ active: form.compression_level === lv.id }" @click="form.compression_level = lv.id; saveField('compressionLevel', lv.id)">{{ lv.label }}</button>
@@ -427,7 +427,7 @@ const form = reactive({
   openai_ua: '',
   anthropic_ua: '',
   hide_mapped_models: true,
-  compression_level: 'minimal',
+  compression_level: 'none',
   push_enabled: true,
   security: {
     tokenAuth: false,

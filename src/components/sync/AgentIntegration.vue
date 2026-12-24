@@ -268,7 +268,7 @@ const isCacheStale = computed(() => {
 
 // ─── 智能体 Logo ───
 
-const agentLogoMap: Record<AgentKind, string> = {
+const agentLogoMap: Record<AgentKind, string | null> = {
   dsh: logoDeepseek,
   claude_code: logoClaude,
   opencode: logoOpencode,
@@ -278,6 +278,8 @@ const agentLogoMap: Record<AgentKind, string> = {
   windsurf: logoWindsurf,
   copilot: logoCopilot,
   zed: logoZed,
+  zcode: null,
+  codebuddy: null,
 }
 
 // ─── 映射表 ───
@@ -292,6 +294,8 @@ const agentDisplayNames: Record<AgentKind, string> = {
   windsurf: 'Windsurf',
   copilot: 'GitHub Copilot',
   zed: 'Zed',
+  zcode: 'ZCode',
+  codebuddy: 'CodeBuddy',
 }
 
 const agentIcons: Record<AgentKind, string> = {
@@ -304,6 +308,8 @@ const agentIcons: Record<AgentKind, string> = {
   windsurf: 'W',
   copilot: 'Co',
   zed: 'Z',
+  zcode: 'Zc',
+  codebuddy: 'Cb',
 }
 
 const agentIconClasses: Record<AgentKind, string> = {
@@ -316,6 +322,8 @@ const agentIconClasses: Record<AgentKind, string> = {
   windsurf: 'icon-windsurf',
   copilot: 'icon-copilot',
   zed: 'icon-zed',
+  zcode: 'icon-zcode',
+  codebuddy: 'icon-codebuddy',
 }
 
 const statusTextMap: Record<VortexConfigStatus, string> = {
@@ -610,6 +618,8 @@ onMounted(() => {
 .agent-icon-wrap.icon-windsurf { background: #0b1e2d; }
 .agent-icon-wrap.icon-copilot  { background: #0d1117; }
 .agent-icon-wrap.icon-zed      { background: #1348DC; }
+.agent-icon-wrap.icon-zcode    { background: #1d4ed8; }
+.agent-icon-wrap.icon-codebuddy { background: #0f766e; }
 
 .agent-identity {
   flex: 1;

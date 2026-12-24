@@ -40,7 +40,16 @@ impl CodexAdapter {
         let doc: DocumentMut = content.parse()
             .map_err(|e| format!("解析 TOML 失败: {}", e))?;
 
-        // 检查是否有 [provider.vortex] 或 [provider.custom.vortex]
+        // 新版 Codex（0.1x+）使用顶层 model_provider + [model_providers.vortex]
+        if let Some(providers) = doc.get("model_providers").and_then(|p| p.as_table())
+            && providers.contains_key("vortex") {
+                return Ok(true);
+        }
+        if doc.get("model_provider").and_then(|m| m.as_str()) == Some("vortex") {
+            return Ok(true);
+        }
+
+        // 兼容旧版：[provider.vortex] 或 [provider.custom.vortex]
         if let Some(provider) = doc.get("provider")
             && let Some(provider_table) = provider.as_table() {
                 // 检查直接子项
@@ -175,39 +184,28 @@ impl AgentAdapter for CodexAdapter {
             DocumentMut::new()
         };
 
-        // 确保 [provider] 表存在
-        if doc.get("provider").is_none() {
-            doc["provider"] = Item::Table(Table::new());
+        // 新版 Codex 配置格式：顶层 model_provider + [model_providers.vortex]。
+        // 旧实现写 [provider.custom.vortex]，Codex 并不识别该段，配置不会生效。
+        if doc.get("model_providers").is_none() {
+            doc["model_providers"] = Item::Table(Table::new());
         }
+        let providers = doc["model_providers"].as_table_mut().unwrap();
 
-        // 添加 [provider.custom.vortex] 配置
-        let provider = doc["provider"].as_table_mut().unwrap();
-
-        if provider.get("custom").is_none() {
-            provider["custom"] = Item::Table(Table::new());
-        }
-
-        let custom = provider["custom"].as_table_mut().unwrap();
-
-        // 创建 vortex 提供方配置
         let mut vortex_table = Table::new();
         vortex_table["name"] = value("Vortex");
         vortex_table["base_url"] = value(&config.openai_base_url);
+        // Codex 新版默认且仅支持 responses 协议，Vortex 提供 /v1/responses
+        vortex_table["wire_api"] = value("responses");
         vortex_table["env_key"] = value("VORTEX_API_KEY");
+        providers["vortex"] = Item::Table(vortex_table);
 
-        // 添加模型列表
-        let mut models_array = toml_edit::Array::new();
-        for model in &config.models {
-            models_array.push(model.id.as_str());
+        // 未指定默认提供方/模型时，指向 vortex 与第一个可用模型
+        if doc.get("model_provider").is_none() {
+            doc["model_provider"] = value("vortex");
         }
-        vortex_table["models"] = value(models_array);
-
-        custom["vortex"] = Item::Table(vortex_table);
-
-        // 设置默认模型（如果未设置）
-        if let Some(first_model) = config.models.first()
-            && provider.get("model").is_none() {
-                provider["model"] = value(first_model.id.as_str());
+        if doc.get("model").is_none()
+            && let Some(first_model) = config.models.first() {
+                doc["model"] = value(first_model.id.as_str());
             }
 
         // 写入配置文件
@@ -252,5 +250,50 @@ impl AgentAdapter for CodexAdapter {
             success: true,
             error: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_integrations::{ModelInfo, VortexGatewayConfig};
+    use tempfile::TempDir;
+
+    #[test]
+    fn detects_model_providers_vortex_config() {
+        let dir = TempDir::new().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            "model_provider = \"vortex\"\nmodel = \"xing4.1\"\n\n[model_providers.vortex]\nname = \"vortex\"\nbase_url = \"http://127.0.0.1:10168/v1\"\nwire_api = \"responses\"\n",
+        )
+        .unwrap();
+        assert!(CodexAdapter::check_vortex_configured(&cfg).unwrap());
+    }
+
+    #[test]
+    fn apply_writes_model_providers_section() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path();
+        let backup = home.join("backup");
+        let config = VortexGatewayConfig::new(
+            10168,
+            "test-token".to_string(),
+            vec![ModelInfo {
+                id: "xing4.1".to_string(),
+                name: "xing4.1".to_string(),
+                provider: "custom-openai".to_string(),
+                context_window: None,
+            }],
+            None,
+            10169,
+        );
+        CodexAdapter.apply(home, &config, &backup).unwrap();
+        let cfg = home.join(".codex/config.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("[model_providers.vortex]"), "{text}");
+        assert!(text.contains("wire_api = \"responses\""), "{text}");
+        assert!(text.contains("model_provider = \"vortex\""), "{text}");
+        assert!(CodexAdapter::check_vortex_configured(&cfg).unwrap());
     }
 }

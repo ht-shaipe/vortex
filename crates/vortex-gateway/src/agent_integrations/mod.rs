@@ -44,6 +44,12 @@ pub enum AgentKind {
     Copilot,
     /// Zed Editor (仅检测)
     Zed,
+    /// ZCode（智谱）
+    #[serde(rename = "zcode")]
+    ZCode,
+    /// CodeBuddy（腾讯）
+    #[serde(rename = "codebuddy")]
+    CodeBuddy,
 }
 
 impl AgentKind {
@@ -58,6 +64,8 @@ impl AgentKind {
         AgentKind::Windsurf,
         AgentKind::Copilot,
         AgentKind::Zed,
+        AgentKind::ZCode,
+        AgentKind::CodeBuddy,
     ];
 
     /// 智能体显示名称
@@ -72,6 +80,8 @@ impl AgentKind {
             AgentKind::Windsurf => "Windsurf",
             AgentKind::Copilot => "GitHub Copilot",
             AgentKind::Zed => "Zed",
+            AgentKind::ZCode => "ZCode",
+            AgentKind::CodeBuddy => "CodeBuddy",
         }
     }
 
@@ -88,6 +98,8 @@ impl AgentKind {
                 | AgentKind::Codex
                 | AgentKind::QwenCode
                 | AgentKind::Qoder
+                | AgentKind::ZCode
+                | AgentKind::CodeBuddy
         )
     }
 
@@ -103,6 +115,8 @@ impl AgentKind {
             AgentKind::Windsurf => vec![".codeium/windsurf/config.json"],
             AgentKind::Copilot => vec![],
             AgentKind::Zed => vec![".config/zed/settings.json"],
+            AgentKind::ZCode => vec![".zcode/v2/provider_config.json"],
+            AgentKind::CodeBuddy => vec![".codebuddy/models.json"],
         }
     }
 }
@@ -380,6 +394,11 @@ impl AdapterRegistry {
                 AgentKind::Zed,
                 "Zed 暂不支持自动配置，请在 settings.json 中手动设置",
             )),
+        );
+        adapters.insert(AgentKind::ZCode, Box::new(adapters::zcode::ZCodeAdapter::new()));
+        adapters.insert(
+            AgentKind::CodeBuddy,
+            Box::new(adapters::codebuddy::CodeBuddyAdapter::new()),
         );
 
         Self { adapters }

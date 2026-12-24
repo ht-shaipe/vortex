@@ -382,6 +382,27 @@ fn is_version_segment(s: &str) -> bool {
     s.starts_with('v') && s.len() > 1 && s[1..].chars().all(|c| c.is_ascii_digit())
 }
 
+/// 将 `developer` 角色降级为 `system`，避免上游 400。
+///
+/// 为什么：Codex 等新版客户端按 OpenAI 最新规范用 `role: "developer"` 下发系统指令，
+/// 但部分上游 OpenAI 兼容端点（如星4.1）只接受
+/// `system / assistant / user / tool / function` 五种角色，原样透传会返回
+/// `invalid_parameter_error: developer is not one of [...]`。
+/// 放在发上游前的统一请求组装点，使 `/v1/responses` 与 `/v1/chat/completions`
+/// 两条入口都受益，且不影响本地缓存与日志中的原始请求形态。
+fn normalize_upstream_roles(body: &mut Value) {
+    let Some(msgs) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+    for msg in msgs.iter_mut() {
+        if let Some(obj) = msg.as_object_mut()
+            && obj.get("role").and_then(|r| r.as_str()) == Some("developer")
+        {
+            obj.insert("role".to_string(), json!("system"));
+        }
+    }
+}
+
 /// OpenAI 格式执行器
 ///
 /// 直接使用 OpenAI chat/completions 接口格式，请求与响应无需转换。
@@ -424,6 +445,8 @@ impl ProviderExecutor for OpenAIExecutor {
 
         // 构建请求体：在原始消息基础上注入模型与采样参数
         let mut body = request.messages.clone();
+        // 上游角色兼容：developer → system（见函数注释）
+        normalize_upstream_roles(&mut body);
         if let Some(obj) = body.as_object_mut() {
             obj.insert("model".to_string(), json!(model));
             if let Some(temp) = request.temperature {
@@ -1230,6 +1253,28 @@ mod web_tests {
         // 只有 assistant 历史
         let body = json!({"messages": [{"role": "assistant", "content": "答"}]});
         assert!(web_question(&body).is_none());
+    }
+
+    #[test]
+    fn normalize_upstream_roles_downgrades_developer_only() {
+        let mut body = json!({
+            "model": "xing4.1",
+            "messages": [
+                {"role": "developer", "content": "You are Codex"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "tool", "tool_call_id": "call_1", "content": "ok"}
+            ]
+        });
+        normalize_upstream_roles(&mut body);
+        let roles: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "tool"]);
+        assert_eq!(body["messages"][0]["content"], "You are Codex");
     }
 
     #[test]

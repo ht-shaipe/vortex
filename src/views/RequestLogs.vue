@@ -177,6 +177,7 @@ const agentNames: Record<string, string> = {
   qwen_code: 'Qwen Code',
   dsh: 'DeepSeek',
   zcode: 'ZCode',
+  codebuddy: 'CodeBuddy',
   gemini_cli: 'Gemini CLI',
   cursor_agent: 'Cursor',
   qoder: 'Qoder',

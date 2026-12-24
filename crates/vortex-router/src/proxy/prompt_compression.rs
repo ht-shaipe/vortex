@@ -11,12 +11,12 @@ use serde_json::Value;
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
 pub enum CompressionLevel {
-    /// 不压缩
-    None,
-    /// 最小压缩：去重 system + 裁剪 tool 输出 + 截断长 user/assistant content
+    /// 不压缩（默认：压缩对编码代理是破坏性的，必须显式开启）
     #[default]
+    None,
+    /// 最小压缩：去重 system + 截断超长 user/assistant content，**不改写 tool 输出**
     Minimal,
-    /// 激进压缩：minimal + 裁剪陈旧上下文 + 裁剪所有超长 content
+    /// 激进压缩：minimal + 裁剪 tool 输出 + 裁剪所有超长 content
     Aggressive,
 }
 
@@ -32,9 +32,9 @@ pub struct CompressionConfig {
     pub max_messages: usize,
     /// 是否去重连续相同角色的消息
     pub dedup_consecutive: bool,
-    /// 是否裁剪 tool 输出（只保留最后 N 行）
+    /// 是否裁剪 tool 输出（仅 aggressive 生效，只保留最后 N 行）
     pub trim_tool_output: bool,
-    /// tool 输出保留行数
+    /// aggressive 下 tool 输出保留行数
     pub tool_output_lines: usize,
     /// 激进模式下 content 字符串的最大字符数（超出截断）
     pub max_content_chars: usize,
@@ -50,7 +50,7 @@ impl Default for CompressionConfig {
             max_messages: 50,
             dedup_consecutive: true,
             trim_tool_output: true,
-            tool_output_lines: 10,
+            tool_output_lines: 50,
             max_content_chars: 20000,
             minimal_content_chars: 8000,
         }
@@ -143,8 +143,11 @@ fn compress_array(arr: &[Value], config: &CompressionConfig) -> (Vec<Value>, i64
 
         let mut msg = msg.clone();
 
-        // 裁剪 tool 输出
-        if config.trim_tool_output && role == "tool"
+        // 裁剪 tool 输出：仅 aggressive 模式执行。
+        // Minimal 绝不能动 tool 输出——只保留尾部若干行会让模型看不到文件主体，
+        // 表现为反复重读同一文件、最终空回复结束（Codex 实测）。
+        if config.trim_tool_output && config.level == CompressionLevel::Aggressive
+            && role == "tool"
             && let Some(content) = msg.get_mut("content")
                 && let Some(s) = content.as_str() {
                     let lines: Vec<&str> = s.lines().collect();
@@ -232,10 +235,27 @@ mod tests {
         }
     }
 
-    /// 网关端点实际传入形态：完整请求体对象（含 "messages" 字段），应正常压缩并写回
+    /// Minimal 模式不得改写 tool 输出：编码代理依赖完整文件内容，裁剪会导致模型反复重读
+    #[test]
+    fn minimal_keeps_tool_output_intact() {
+        let long_tool_output = (0..80).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
+        let body = json!({
+            "model": "gpt-4o",
+            "messages": [
+                {"role": "system", "content": "you are helpful"},
+                {"role": "user", "content": "run it"},
+                {"role": "tool", "tool_call_id": "t1", "content": long_tool_output},
+            ]
+        });
+        let (out, saved) = compress_messages(&body, &config(CompressionLevel::Minimal));
+        assert_eq!(saved, 0, "minimal 不应改动 tool 输出，saved 应为 0");
+        assert_eq!(out["messages"][2]["content"], body["messages"][2]["content"]);
+    }
+
+    /// 网关端点实际传入形态：完整请求体对象（含 "messages" 字段），aggressive 应裁剪并写回
     #[test]
     fn object_body_with_messages_array_is_compressed() {
-        let long_tool_output = (0..50).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
+        let long_tool_output = (0..80).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
         let body = json!({
             "model": "gpt-4o",
             "max_tokens": 1024,
@@ -245,23 +265,26 @@ mod tests {
                 {"role": "tool", "tool_call_id": "t1", "content": long_tool_output},
             ]
         });
-        let (out, saved) = compress_messages(&body, &config(CompressionLevel::Minimal));
+        let (out, saved) = compress_messages(&body, &config(CompressionLevel::Aggressive));
         assert!(saved > 0, "saved should be > 0, got {}", saved);
         assert_eq!(out["model"], "gpt-4o", "请求体其它字段应保留");
         let msgs = out["messages"].as_array().unwrap();
         assert_eq!(msgs.len(), 3);
         let tool_content = msgs[2]["content"].as_str().unwrap();
-        assert!(tool_content.starts_with("[...truncated 40 lines...]\n"), "tool 输出应裁剪为最后 10 行");
+        assert!(
+            tool_content.starts_with("[...truncated 30 lines...]\n"),
+            "aggressive 下 tool 输出应裁剪为最后 50 行"
+        );
     }
 
     /// 纯消息数组形态（旧行为）仍应支持
     #[test]
     fn array_input_still_supported() {
-        let long_tool_output = (0..50).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
+        let long_tool_output = (0..80).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
         let arr = json!([
             {"role": "tool", "tool_call_id": "t1", "content": long_tool_output},
         ]);
-        let (out, saved) = compress_messages(&arr, &config(CompressionLevel::Minimal));
+        let (out, saved) = compress_messages(&arr, &config(CompressionLevel::Aggressive));
         assert!(saved > 0);
         assert!(out.as_array().unwrap()[0]["content"].as_str().unwrap().contains("[...truncated"));
     }
