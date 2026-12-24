@@ -46,7 +46,7 @@ impl Default for CompressionConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            level: CompressionLevel::Minimal,
+            level: CompressionLevel::None,
             max_messages: 50,
             dedup_consecutive: true,
             trim_tool_output: true,

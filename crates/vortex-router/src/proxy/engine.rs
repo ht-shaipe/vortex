@@ -110,7 +110,7 @@ impl ProxyEngine {
             let comp_config = {
                 let pool = state.db_pool().clone();
                 let level_str = tokio::task::spawn_blocking(move || -> String {
-                    let Ok(conn) = vortex_store::db::core::get_conn(&pool) else { return "minimal".to_string() };
+                    let Ok(conn) = vortex_store::db::core::get_conn(&pool) else { return "none".to_string() };
                     let val = vortex_store::db::settings::get(&conn, "settings", "general").unwrap_or(None);
                     // 未显式配置时默认不压缩：压缩会改写 tool 输出/长文本，对 Codex 等
                     // 编码代理是破坏性的（模型看不到文件内容 → 反复重读 → 空回复结束回合），
@@ -123,9 +123,11 @@ impl ProxyEngine {
                 }).await.unwrap_or_else(|_| "none".to_string());
 
                 let level = match level_str.as_str() {
-                    "none" => crate::proxy::prompt_compression::CompressionLevel::None,
+                    "minimal" => crate::proxy::prompt_compression::CompressionLevel::Minimal,
                     "aggressive" => crate::proxy::prompt_compression::CompressionLevel::Aggressive,
-                    _ => crate::proxy::prompt_compression::CompressionLevel::Minimal,
+                    // "none" 及任何无法识别的历史/脏值都按不压缩处理（fail-safe），
+                    // 避免未知配置意外落入会改写 tool 输出的压缩分支。
+                    _ => crate::proxy::prompt_compression::CompressionLevel::None,
                 };
                 crate::proxy::prompt_compression::CompressionConfig {
                     enabled: level != crate::proxy::prompt_compression::CompressionLevel::None,

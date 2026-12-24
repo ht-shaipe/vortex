@@ -88,6 +88,25 @@ pub fn blocked_web_platforms(
         .collect()
 }
 
+/// 计算存在“可用连接”的网页版平台集合（`is_active = 1` 且非测试失败）。
+///
+/// 用于 cookie 目录扫描自动拉起：只有用户实际配置且可用的 web 连接才应
+/// 触发常驻 worker，避免磁盘残留 cookies（无对应连接记录）导致无意义启动。
+pub fn usable_web_platforms(
+    conns: &[vortex_store::db::models::ProviderConnection],
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for c in conns {
+        let Some(platform) = c.provider.strip_prefix("web-") else {
+            continue;
+        };
+        if c.is_active && !c.is_test_failed() {
+            out.insert(platform.to_string());
+        }
+    }
+    out
+}
+
 /// 网页版平台桥接：worker 集合 + CDP 授权管理。
 pub struct WebProviderBridge {
     /// 平台 → worker 命令通道发送端
@@ -110,13 +129,17 @@ impl WebProviderBridge {
     /// - `autostart_blocklist`：不自动拉起 worker 的平台集合（连接均不可用：
     ///   已禁用或测试失败），避免页面驻留后不断向平台轮询；聊天、测试与
     ///   授权路径经 [`Self::ensure_platform`] 按需重启，恢复后自动回归
+    /// - `scan_autostart_allowlist`：cookie 扫描自动拉起的允许集合（存在任一
+    ///   可用 `web-*` 连接的 platform）。无对应连接记录的平台即使磁盘有残留
+    ///   cookies 也不自动启动，避免“未配置/未授权”平台白跑页面。
     ///
-    /// 除显式列表外，磁盘上已保存登录凭据（cookies.json）的已知平台
-    /// 会在启动时自动拉起 worker——重启网关后已授权平台无需手动干预。
+    /// 除显式列表外，磁盘上已保存登录凭据（cookies.json）且存在可用连接的
+    /// 已知平台会在启动时自动拉起 worker——重启网关后已授权平台无需手动干预。
     pub fn new(
         data_dir: &str,
         platforms_csv: &str,
         autostart_blocklist: &HashSet<String>,
+        scan_autostart_allowlist: &HashSet<String>,
     ) -> Self {
         let mut common = CommonCfg::from_env();
         common.storage_base = format!("{}/web-providers", data_dir.trim_end_matches('/'));
@@ -150,7 +173,8 @@ impl WebProviderBridge {
             }
         }
         // 已授权平台自动拉起：扫描存储目录，凡是有 cookies.json 的已知平台
-        // （且尚未启动）直接启动 worker，恢复会话供别名/直连路由使用
+        // （且存在可用 web 连接、尚未启动）才启动 worker，恢复会话供别名/直连路由使用。
+        // 无对应连接记录的平台不自动启动，避免磁盘残留 cookies 误触发（如未配置的 kimi）。
         if let Ok(entries) = std::fs::read_dir(&common.storage_base) {
             for entry in entries.flatten() {
                 if !entry.path().is_dir() {
@@ -166,6 +190,12 @@ impl WebProviderBridge {
                 if autostart_blocklist.contains(&name) {
                     log::info!(
                         "[web] 已授权平台 {name} 的连接均不可用（已禁用或测试失败），worker 不自动启动；重新启用并测试通过后自动恢复"
+                    );
+                    continue;
+                }
+                if !scan_autostart_allowlist.contains(&name) {
+                    log::info!(
+                        "[web] 检测到平台 {name} 的本地 cookies，但未配置可用的 web 连接，worker 不自动启动（可在「网页版账号」中重新授权/启用）"
                     );
                     continue;
                 }
@@ -865,5 +895,35 @@ mod autostart_tests {
             conn("custom-openai", false, "error"),
         ];
         assert!(blocked_web_platforms(&conns).is_empty());
+    }
+
+    #[test]
+    fn usable_web_platforms_only_includes_active_healthy_web_conns() {
+        let conns = vec![
+            conn("web-doubao", true, "ok"),
+            conn("web-kimi", true, "error"),    // 失败不可用
+            conn("web-qianwen", false, "ok"),   // 已禁用
+            conn("web-deepseek", true, "unknown"),
+            conn("custom-openai", true, "ok"),   // 非 web 平台
+        ];
+        let usable = usable_web_platforms(&conns);
+        assert!(usable.contains("doubao"));
+        assert!(usable.contains("deepseek"));
+        assert!(!usable.contains("kimi"));
+        assert!(!usable.contains("qianwen"));
+        assert!(!usable.contains("custom-openai"));
+    }
+
+    #[test]
+    fn no_connection_record_means_not_autostartable_by_scan() {
+        // 模拟：磁盘残留 kimi cookies，但 DB 里没有 web-kimi 连接记录。
+        // blocked 集合不包含它（保持原行为），但 usable 集合也不包含它，
+        // cookie 扫描应以 usable 集合为准，不自动启动。
+        let conns = vec![conn("web-doubao", true, "error")];
+        let blocked = blocked_web_platforms(&conns);
+        let usable = usable_web_platforms(&conns);
+        assert!(blocked.contains("doubao"));
+        assert!(!blocked.contains("kimi"));
+        assert!(!usable.contains("kimi"));
     }
 }

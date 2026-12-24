@@ -190,11 +190,12 @@ pub fn create_app_state(cfg: AppConfig) -> vortex_store::error::Result<Arc<AppSt
     // ensure_platform 按需重启 worker，重新启用且测试通过后自动恢复。
     let web_platforms = std::env::var("VORTEX_WEB_PLATFORMS")
         .unwrap_or_else(|_| "doubao".to_string());
-    let blocked_web_platforms = match db::core::get_conn(&db_pool) {
+    let (blocked_web_platforms, usable_web_platforms) = match db::core::get_conn(&db_pool) {
         Ok(conn) => match db::providers::list(&conn, &encryption_key) {
-            Ok(conns) => {
-                services::web_provider_service::blocked_web_platforms(&conns)
-            }
+            Ok(conns) => (
+                services::web_provider_service::blocked_web_platforms(&conns),
+                services::web_provider_service::usable_web_platforms(&conns),
+            ),
             Err(e) => {
                 log::warn!("[web] 读取连接列表失败，网页版平台按原行为全部自动拉起: {e}");
                 Default::default()
@@ -215,6 +216,7 @@ pub fn create_app_state(cfg: AppConfig) -> vortex_store::error::Result<Arc<AppSt
         &cfg.data_dir.to_string_lossy(),
         &web_platforms,
         &blocked_web_platforms,
+        &usable_web_platforms,
     ));
 
     Ok(Arc::new(AppState {
