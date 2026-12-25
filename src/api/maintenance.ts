@@ -2,7 +2,7 @@
  * 存储维护 API。
  *
  * 对应后端 `/api/maintenance/storage`：大表（压缩存档/请求日志）限额
- * 清理。统计数据（usage_history）永不因预算被删。
+ * 清理。统计数据（usage_daily）永不因预算或清理请求日志被删。
  */
 import api from './client'
 
@@ -14,6 +14,7 @@ export interface StorageStats {
   callLogRows: number
   callLogDetailBytes: number
   usageRows: number
+  usageDailyRows: number
 }
 
 /** 清理报告 */

@@ -291,6 +291,7 @@ pub fn start_api_server(
                             .route("/keys/{id}", web::delete().to(api::management::keys::delete_key))
                             .route("/usage", web::get().to(api::management::usage::get_usage))
                             .route("/usage/stats", web::get().to(api::management::usage::get_stats))
+                            .route("/usage/daily", web::get().to(api::management::usage::get_usage_daily))
                             .route("/settings", web::get().to(api::management::settings::get_settings))
                             .route("/settings", web::patch().to(api::management::settings::update_settings))
                             .route("/tls/custom", web::get().to(api::management::tls::get_custom_cert))
@@ -333,6 +334,8 @@ pub fn start_api_server(
                             .route("/maintenance/storage", web::get().to(api::management::maintenance::storage_info))
                             .route("/maintenance/storage/cleanup", web::post().to(api::management::maintenance::storage_cleanup))
                             .route("/maintenance/log/clear", web::post().to(api::management::maintenance::log_clear))
+                            .route("/maintenance/request-logs/prune", web::post().to(api::management::maintenance::request_logs_prune))
+                            .route("/maintenance/request-logs/clear", web::post().to(api::management::maintenance::request_logs_clear))
                             .route("/latency-stats", web::get().to(api::management::latency_stats::latency_stats))
                             .route("/playground", web::post().to(api::management::playground::playground))
                             .route("/cost-analysis", web::get().to(api::management::cost_analysis::cost_analysis))
@@ -436,7 +439,7 @@ pub fn start_api_server(
                 });
             }
 
-            // 存储预算巡检：统计数据（usage_history）全保留，压缩存档/
+            // 存储预算巡检：统计数据（usage_daily）全保留，压缩存档/
             // 日志大表限额自动清理 + VACUUM 收缩（含过期存档清理，取代
             // 原先"先睡 24h 才首次执行"的过期清理任务——桌面应用很少
             // 连跑 24h，旧任务实际从未执行过）。启动 2 分钟后首跑，

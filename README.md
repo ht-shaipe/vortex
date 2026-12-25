@@ -30,7 +30,7 @@ Vortex 是一个基于 **Rust (Actix-Web) + Vue 3** 构建的 AI 网关应用。
 - **模型自动归纳** — 按模型家族自动将同族模型（如 gpt-4o、gpt-4o-2024-08-06、glm-5.3-flash:free）归纳为虚拟名，单模型家族同样生成同名别名保证全覆盖；开启「隐藏已映射的真实模型」后 `/v1/models` 仅输出虚拟模型列表，减少使用者选择负担
 - **安全存储** — API 密钥使用 AES-256-GCM 加密存储
 - **访问令牌开箱即用** — 首次启动默认开启 Token 鉴权并自动生成访问令牌，接入指南页一键复制并代入示例代码；多数客户端要求 API Key 字段非空才能发起请求，无需额外配置即可接入
-- **用量统计** — 按提供商、模型、时间维度记录请求数、Token 用量和成本；缓存创建/读取与推理 Token 从上游真实提取落库，不再恒为 0；上游未返回用量时自动按文本长度估算（中文 1 字 ≈ 1 token，其他 4 字符 ≈ 1 token），日志与统计中标记估算请求数，区分估算值与真实值
+- **用量统计** — 按提供商、模型、时间维度记录请求数、Token 用量和成本，按天汇总到独立 `usage_daily` 表（清理请求日志不影响历史统计与热力图）；缓存创建/读取与推理 Token 从上游真实提取落库，不再恒为 0；上游未返回用量时自动按文本长度估算（中文 1 字 ≈ 1 token，其他 4 字符 ≈ 1 token），日志与统计中标记估算请求数，区分估算值与真实值
 - **免费 Token 目录** — 内置 43 个可申请免费额度的 AI 平台（国内 / 海外 / 本地部署），标注是否支持 API、是否需绑卡与实名，支持自行提交推荐并保存到本地
 - **内置对话** — 应用内直接对话测试，支持会话分支树、模型选择、流式输出，数据持久化到 localStorage
 - **模型选择对话框** — 获取远程模型后弹出对话框，checkbox 多选批量管理，支持搜索与全选
@@ -199,6 +199,7 @@ curl http://localhost:10168/v1/chat/completions \
 | `VORTEX_PUSH_ENABLED` | `true` | 活动推送连接开关（显式设置时优先于设置页开关，见 [活动推送与在线统计](#活动推送与在线统计)） |
 | `VORTEX_PUSH_ENDPOINT` | `https://hub.htui.cc` | 推送服务器 gRPC 地址（默认公网域名 TLS 零配置；本地明文测试显式写 `http://host:port`） |
 | `VORTEX_LOG_LEVEL` | `info` | 日志级别 |
+| `VORTEX_WEB_PLATFORMS` | `doubao` | 网页版平台 worker 启动白名单（逗号分隔：`doubao/chatgpt/claude/deepseek/qianwen/kimi`）；未列出的平台可在「网页版账号」页授权时按需启动，已授权且有可用 web 连接的平台会自动恢复 |
 | `VORTEX_TLS` | `false` | 启用本地 HTTPS（双端口，见下方 [HTTPS 访问](#https-访问)） |
 | `VORTEX_TLS_HTTPS_PORT` | `VORTEX_PORT + 1` | HTTPS 监听端口（双端口模式） |
 | `VORTEX_TLS_CERT` / `VORTEX_TLS_KEY` | 自动生成 | 外部证书 / 私钥 PEM 路径（设置后跳过自动生成） |
@@ -317,7 +318,10 @@ curl -H "Authorization: Bearer sk-your-admin-token" http://127.0.0.1:9091/admin/
 | GET/POST | `/api/keys` | API 密钥列表/创建 |
 | GET/DELETE | `/api/keys/{id}` | 单个 API 密钥操作 |
 | GET | `/api/usage` | 用量记录 |
-| GET | `/api/usage/stats` | 用量统计 |
+| GET | `/api/usage/stats` | 用量统计（读取按天汇总表） |
+| GET | `/api/usage/daily` | 按天用量汇总（热力图/趋势数据源） |
+| POST | `/api/maintenance/request-logs/prune` | 按保留天数清理请求日志明细（不影响按天统计） |
+| POST | `/api/maintenance/request-logs/clear` | 清空请求日志明细（不影响按天统计） |
 | GET/PATCH | `/api/settings` | 设置 |
 | GET/POST | `/api/free-tokens` | 免费 Token 站点列表 / 提交推荐 |
 | DELETE | `/api/free-tokens/{id}` | 删除用户提交的推荐（内置条目不可删） |

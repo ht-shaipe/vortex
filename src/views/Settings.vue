@@ -312,7 +312,8 @@
                   当前 {{ storageLoading ? '…' : fmtSize(storage.stats?.dbFileBytes ?? 0) }} / 预算 {{ storage.budgetMb }}MB
                   <template v-if="storage.stats">
                     · 压缩存档 {{ storage.stats.compressedRows }} 条（{{ fmtSize(storage.stats.compressedBytes) }}）
-                    · 用量统计 {{ storage.stats.usageRows }} 条（永久保留）
+                    · 请求明细 {{ storage.stats.usageRows }} 条
+                    · 按天汇总 {{ storage.stats.usageDailyRows }} 条（统计永久保留）
                   </template>
                 </div>
               </div>

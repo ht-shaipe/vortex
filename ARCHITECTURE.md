@@ -24,7 +24,7 @@ vortex/
 
 | Crate | 职责 | 可独立复用 |
 |-------|------|------------|
-| `vortex-store` | 数据库（r2d2 连接池 + 18 个迁移）、配置加载、AES-256-GCM 加密、错误类型 | ✓ |
+| `vortex-store` | 数据库（r2d2 连接池 + 21 个迁移）、配置加载、AES-256-GCM 加密、错误类型 | ✓ |
 | `vortex-router` | 代理引擎（ProxyEngine）、提供商注册表、熔断器/重试/速率限制、SSE 流式、格式转换器 | ✓ |
 | `vortex-gateway` | AppState + EngineContext 实现、actix-web 路由注册、services 业务逻辑层、智能体集成 | ✓（vortex-server） |
 | `ai-web-provider` | 网页版平台（豆包 / DeepSeek / 千问 / Kimi / ChatGPT / Claude）worker：CDP 登录编排、cookie 收集持久化、网页对话转 API | ✓（库依赖） |
@@ -88,7 +88,12 @@ pub struct AppState {
     pub rate_limiter: RateLimiter,                     // 内存速率限制器 (滑动窗口)
     pub bandit_router: BanditRouter,                   // Thompson 采样 bandit 路由
     pub occupancy: OccupancyTracker,                   // 模型占用追踪 (auto 路由软避让)
+    pub agent_sticky: AgentStickyTracker,              // 终端粘性模型追踪（按 agent 指纹）
     pub sticky_session: StickySessionManager,          // 粘性会话 (auto 路由模型记忆)
+    pub web_bridge: Arc<WebProviderBridge>,            // 网页版平台桥接（obscura worker + CDP 授权）
+    pub push_events: PushEventTx,                      // hub 推送事件广播
+    pub push_history: PushHistory,                     // 最近推送内存缓冲（前端回填）
+    pub push_connected: PushConnected,                 // hub 推送连接状态
     pub encryption_key: Vec<u8>,                       // AES-256-GCM 密钥
     pub proxy_handle: Mutex<Option<ServerHandle>>,     // 网关服务器句柄
     pub proxy_port: u16,                               // 网关监听端口
@@ -100,7 +105,7 @@ pub struct AppState {
 代理引擎通过 `EngineContext` trait 与 `AppState` 解耦，不直接依赖 `AppState` 的具体字段：
 
 ```rust
-pub trait EngineContext: Send + Sync {
+pub trait EngineContext {
     fn db_pool(&self) -> &DbPool;
     fn config(&self) -> &AppConfig;
     fn provider_registry(&self) -> &ProviderRegistry;
@@ -110,6 +115,8 @@ pub trait EngineContext: Send + Sync {
     fn rate_limiter(&self) -> &RateLimiter;
     fn bandit_router(&self) -> &BanditRouter;
     fn occupancy(&self) -> &OccupancyTracker;
+    fn agent_sticky(&self) -> &AgentStickyTracker;
+    fn web_bridge(&self) -> Option<Arc<dyn WebChatBridge>> { None }
 }
 ```
 
@@ -255,7 +262,8 @@ pub struct ProviderDef {
 |------|------|----------|
 | `provider_connections` | 提供商连接 | id, provider, name, api_key/access_token(加密), priority, is_active, test_status, backoff_level, rate_limited_until, consecutive_use_count |
 | `api_keys` | 网关 API 密钥 | id, name, key(唯一, `vx-{32位hex}`), allowed_models, allowed_connections, allowed_endpoints, no_log, auto_resolve, is_active, is_banned, rate_limits, usage_limits |
-| `usage_history` | 用量记录 | provider, model, connection_id, api_key_id, tokens_input/output/cache_read/cache_creation/reasoning, service_tier, status, success, latency_ms, ttft_ms, cost, usage_estimated, saved_tokens, agent |
+| `usage_history` | 请求日志/用量明细（可按保留期清理） | provider, model, connection_id, api_key_id, tokens_input/output/cache_read/cache_creation/reasoning, service_tier, status, success, latency_ms, ttft_ms, cost, usage_estimated, saved_tokens, agent |
+| `usage_daily` | 按天用量汇总（统计账本，永不清理） | 主键 (date, provider, model, connection_id)；requests, errors, estimated_count, tokens_input/output/cache_read/cache_creation/reasoning, saved_tokens, cost, latency_sum_ms, latency_count |
 | `key_value` | 键值存储(设置) | namespace, key, value(JSON) — `settings/general`（端口/UA/隐藏已映射模型等）与 `settings/security`（Token 鉴权、访问令牌、CORS）；首次启动自动写入安全默认值（Token 鉴权开启 + 自动生成访问令牌） |
 | `free_token_sites` | 免费额度站点目录 | id, name, home_url, apply_url, api_supported, api_base, api_format, free_quota, region(`cn`/`global`/`local`), requires_card, requires_verify, tags(JSON), note, provider_id, source(`builtin`/`user`), submitter, sort_order |
 | `model_aliases` | 模型别名（虚拟模型名映射） | id, alias, targets(JSON数组: provider, model, connection_id), created_at |
@@ -282,6 +290,9 @@ pub struct ProviderDef {
 | 016 | `016_usage_agent.sql` | usage_history 添加 agent 列，记录请求来源 Agent/终端标识 |
 | 017 | `017_clear_catalog_seed.sql` | 清空 model_catalog 旧内置种子数据 |
 | 018 | `018_model_alias_sort_order.sql` | model_aliases 添加 sort_order 列，支持自定义排序权重 |
+| 019 | `019_qianwen_site_url.sql` | 修正通义千问站点 URL |
+| 020 | `020_provider_enabled.sql` | provider_connections 添加 enabled 列 |
+| 021 | `021_usage_daily.sql` | usage_daily 按天汇总表建表 + 从既有 usage_history 回填（统计与请求日志解耦，清理日志不影响热力图等统计） |
 
 > 迁移按版本号一次性应用并记录在 `_vortex_migrations` 中；已应用的版本不会重跑，新增内容一律追加新版本文件。
 
@@ -316,7 +327,10 @@ pub struct ProviderDef {
 | `GET/POST /api/keys` | API 密钥列表/创建 |
 | `GET/DELETE /api/keys/{id}` | 单个密钥操作 |
 | `GET /api/usage` | 用量记录列表 |
-| `GET /api/usage/stats` | 用量聚合统计 |
+| `GET /api/usage/stats` | 用量聚合统计（读取 `usage_daily`） |
+| `GET /api/usage/daily` | 按天用量汇总（可按 start/end/provider 过滤） |
+| `POST /api/maintenance/request-logs/prune` | 按保留天数清理请求日志明细（`usage_history`），不影响 `usage_daily` |
+| `POST /api/maintenance/request-logs/clear` | 清空请求日志明细（`usage_history`），不影响 `usage_daily` |
 | `GET/PATCH /api/settings` | 设置读写 |
 | `GET/POST /api/free-tokens` | 免费 Token 站点列表 / 提交推荐（`name` 必填，其余字段可留空） |
 | `DELETE /api/free-tokens/{id}` | 删除用户提交的推荐；内置条目返回 400「内置站点不可删除」 |
@@ -484,11 +498,11 @@ AppLayout
 |------|----------|------|
 | `providers.ts` / `keys.ts` / `usage.ts` / `settings.ts` | 直连 `/api/*` | 与后端接口一一对应 |
 | `freeTokens.ts` | 直连 `/api/free-tokens` | 站点列表 / 提交推荐 / 删除推荐 |
-| `stats.ts` | 前端聚合 | 从 `/api/usage` 原始记录聚合出端点统计 |
+| `stats.ts` | 统计适配层 | 热力图/趋势/日维度统计读取 `/api/usage/daily`（`usage_daily` 汇总）；小时粒度与请求明细读取 `/api/usage` |
 | `sync.ts` | 混合 | cc-switch 迁移、本地配置导出/导入为真实实现；WebDAV 为 TODO 桩 |
 | `notifications.ts` | 远程通知中心 | 从远程服务端拉取站内通知列表 |
 
-后端补齐接口后，只需替换 `stats.ts` / `sync.ts` 中标注 TODO 的函数，组件层无需改动。
+后端补齐接口后，只需替换 `stats.ts` / `sync.ts` 中仍标注 TODO 的函数，组件层无需改动。
 
 ### 状态管理 (Pinia Stores)
 

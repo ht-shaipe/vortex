@@ -3,7 +3,15 @@
     <!-- 页面头部：标题与刷新按钮 -->
     <PageHeader title="请求日志" sub="网关代理的最近请求记录">
       <template #actions>
-        <button type="button" class="btn" :disabled="loading" @click="load">
+        <button type="button" class="btn" :disabled="logBusy || loading" @click="pruneOldLogs">
+          <el-icon v-if="logBusy" class="spin" :size="14"><Loading /></el-icon>
+          <el-icon v-else :size="14"><Delete /></el-icon>清理旧日志
+        </button>
+        <button type="button" class="btn danger" :disabled="logBusy || loading" @click="clearAllLogs">
+          <el-icon v-if="logBusy" class="spin" :size="14"><Loading /></el-icon>
+          <el-icon v-else :size="14"><Delete /></el-icon>清空日志
+        </button>
+        <button type="button" class="btn" :disabled="loading || logBusy" @click="load">
           <el-icon :size="14" :class="{ spin: loading }"><Refresh /></el-icon>刷新
         </button>
       </template>
@@ -70,13 +78,14 @@
  * Token 用量与耗时，支持分页与手动刷新。
  */
 import { onMounted, ref, watch } from 'vue'
-import { Loading, Refresh } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { Loading, Refresh, Delete } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import PageHeader from '@/components/ui/PageHeader.vue'
 import EmptyState from '@/components/ui/EmptyState.vue'
 import StatusBadge from '@/components/ui/StatusBadge.vue'
 import Pagination from '@/components/stats/Pagination.vue'
 import { getUsagePaged } from '@/api/usage'
+import { statsApi } from '@/api/stats'
 import { formatTokenK } from '@/lib/format'
 
 /** 单条日志记录的结构 */
@@ -97,6 +106,7 @@ interface Row {
 
 const records = ref<Row[]>([])
 const loading = ref(true)
+const logBusy = ref(false)
 const page = ref(1)
 const pageSize = 20
 const total = ref(0)
@@ -216,6 +226,74 @@ async function load() {
     ElMessage.error(`加载失败：${e instanceof Error ? e.message : String(e)}`)
   } finally {
     loading.value = false
+  }
+}
+
+/** 清理请求日志后回到第 1 页并刷新列表。 */
+async function reloadFirstPage(): Promise<void> {
+  if (page.value !== 1) page.value = 1
+  else await load()
+}
+
+/**
+ * 清理早于最近 N 天的请求日志明细（usage_history）。
+ * usage_daily 按天汇总永久保留，统计与热力图不受影响。
+ */
+async function pruneOldLogs(): Promise<void> {
+  let input: string
+  try {
+    const r = await ElMessageBox.prompt(
+      '将删除早于最近 N 天的请求日志明细。按天汇总统计会永久保留，热力图、趋势等历史统计不受影响。',
+      '清理旧请求日志',
+      {
+        inputValue: '30',
+        inputPattern: /^[1-9]\d{0,3}$/,
+        inputErrorMessage: '请输入 1–9999 的整数天数',
+        confirmButtonText: '清理',
+        cancelButtonText: '取消',
+        type: 'warning',
+      },
+    )
+    input = r.value
+  } catch {
+    return
+  }
+  const keepDays = Number(input)
+  logBusy.value = true
+  try {
+    const deleted = await statsApi.pruneRequestLogs(keepDays)
+    ElMessage.success(`已清理 ${deleted} 条旧请求日志，历史统计已保留`)
+    await reloadFirstPage()
+  } catch (e) {
+    const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+      || (e instanceof Error ? e.message : String(e))
+    ElMessage.error(`清理失败：${msg}`)
+  } finally {
+    logBusy.value = false
+  }
+}
+
+/**
+ * 清空全部请求日志明细（usage_history），不影响按天汇总统计。
+ */
+async function clearAllLogs(): Promise<void> {
+  const proceed = await ElMessageBox.confirm(
+    '将清空全部请求日志明细（最近请求列表）。按天汇总统计会永久保留，热力图、趋势等历史统计不受影响。',
+    '清空请求日志',
+    { type: 'warning', confirmButtonText: '清空', cancelButtonText: '取消' },
+  ).then(() => true).catch(() => false)
+  if (!proceed) return
+  logBusy.value = true
+  try {
+    const deleted = await statsApi.clearRequestLogs()
+    ElMessage.success(`已清空 ${deleted} 条请求日志，历史统计已保留`)
+    await reloadFirstPage()
+  } catch (e) {
+    const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+      || (e instanceof Error ? e.message : String(e))
+    ElMessage.error(`清空失败：${msg}`)
+  } finally {
+    logBusy.value = false
   }
 }
 

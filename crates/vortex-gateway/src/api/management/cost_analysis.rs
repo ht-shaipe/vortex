@@ -25,28 +25,37 @@ pub async fn cost_analysis(
     let since = query.since.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let conn = vortex_store::db::core::get_conn(&pool).map_err(|e| e.to_string())?;
-        let where_clause = since.as_ref().map(|s| format!("WHERE timestamp >= '{}'", s.replace('\'', "''"))).unwrap_or_default();
+        let since_date = |s: &str| {
+            let e = s.replace('\'', "''");
+            format!("CASE WHEN LENGTH('{e}') = 10 THEN '{e}' ELSE DATE('{e}', 'localtime') END")
+        };
+        let where_clause = since
+            .as_ref()
+            .map(|s| format!("WHERE date >= {}", since_date(s)))
+            .unwrap_or_default();
 
+        // 统计读取 usage_daily 汇总表，清理请求日志（usage_history）不影响成本分析
         let total_cost: f64 = conn.query_row(
-            &format!("SELECT COALESCE(SUM(cost), 0.0) FROM usage_history {}", where_clause), [], |row| row.get(0)
+            &format!("SELECT COALESCE(SUM(cost), 0.0) FROM usage_daily {}", where_clause), [], |row| row.get(0)
         ).unwrap_or(0.0);
 
         let total_saved: i64 = conn.query_row(
-            &format!("SELECT COALESCE(SUM(saved_tokens), 0) FROM usage_history {}", where_clause), [], |row| row.get(0)
+            &format!("SELECT COALESCE(SUM(saved_tokens), 0) FROM usage_daily {}", where_clause), [], |row| row.get(0)
         ).unwrap_or(0);
 
         let total_requests: i64 = conn.query_row(
-            &format!("SELECT COUNT(*) FROM usage_history {}", where_clause), [], |row| row.get(0)
+            &format!("SELECT COALESCE(SUM(requests), 0) FROM usage_daily {}", where_clause), [], |row| row.get(0)
         ).unwrap_or(0);
 
         let mut by_model = Vec::new();
         // 按「供应方 + 模型」分组，同名模型在不同供应方下分行展示；
         // 按使用量（输入+输出 Tokens）倒序，使用最多的模型排在最前；成本作次级排序
         let sql = format!(
-            "SELECT provider, model, COUNT(*) as cnt, COALESCE(SUM(cost), 0) as cost, \
+            "SELECT NULLIF(provider, ''), NULLIF(model, ''), COALESCE(SUM(requests), 0) as cnt, \
+             COALESCE(SUM(cost), 0) as cost, \
              COALESCE(SUM(tokens_input), 0) as tin, COALESCE(SUM(tokens_output), 0) as tout, \
              COALESCE(SUM(saved_tokens), 0) as saved \
-             FROM usage_history {} GROUP BY provider, model \
+             FROM usage_daily {} GROUP BY provider, model \
              ORDER BY (COALESCE(SUM(tokens_input), 0) + COALESCE(SUM(tokens_output), 0)) DESC, cost DESC",
             where_clause
         );
@@ -66,8 +75,8 @@ pub async fn cost_analysis(
 
         let mut by_provider = Vec::new();
         let sql2 = format!(
-            "SELECT provider, COUNT(*) as cnt, COALESCE(SUM(cost), 0) as cost \
-             FROM usage_history {} GROUP BY provider ORDER BY cost DESC",
+            "SELECT NULLIF(provider, ''), COALESCE(SUM(requests), 0) as cnt, COALESCE(SUM(cost), 0) as cost \
+             FROM usage_daily {} GROUP BY provider ORDER BY cost DESC",
             where_clause
         );
         let mut stmt2 = conn.prepare(&sql2).map_err(|e| e.to_string())?;
@@ -82,9 +91,9 @@ pub async fn cost_analysis(
 
         let mut by_day = Vec::new();
         let sql3 = format!(
-            "SELECT DATE(timestamp) as day, COUNT(*) as cnt, COALESCE(SUM(cost), 0) as cost, \
+            "SELECT date, COALESCE(SUM(requests), 0) as cnt, COALESCE(SUM(cost), 0) as cost, \
              COALESCE(SUM(saved_tokens), 0) as saved \
-             FROM usage_history {} GROUP BY DATE(timestamp) ORDER BY day DESC LIMIT 30",
+             FROM usage_daily {} GROUP BY date ORDER BY date DESC LIMIT 30",
             where_clause
         );
         let mut stmt3 = conn.prepare(&sql3).map_err(|e| e.to_string())?;

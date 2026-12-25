@@ -1,8 +1,8 @@
 //! 存储预算维护：控制日志/详情大表占用的磁盘空间。
 //!
 //! 设计：
-//! - **统计全保留**：`usage_history`（用量统计）行数小、是账本，永不因
-//!   预算被删；
+//! - **统计全保留**：统计账本已独立为 `usage_daily`（按天汇总，行数少），
+//!   永不因预算或清理请求日志被删；`usage_history` 是需要时可清理的请求明细；
 //! - **大表限额**：`compressed_content`（压缩前的原始 prompt 存档，
 //!   单行可达数百 KB，历史上撑到 700MB+）与 `call_logs`（请求日志，
 //!   含 request_summary 等大字段）是膨胀源；
@@ -46,8 +46,10 @@ pub struct StorageStats {
     pub call_log_rows: i64,
     /// call_logs 大字段（request_summary + error_summary）总字节（估算）
     pub call_log_detail_bytes: i64,
-    /// usage_history 行数（统计账本，永不因预算清理）
+    /// usage_history 行数（请求明细，可经 maintenance 清理）
     pub usage_rows: i64,
+    /// usage_daily 行数（按天汇总统计账本，永不清理）
+    pub usage_daily_rows: i64,
 }
 
 /// 清理动作报告
@@ -112,6 +114,7 @@ pub fn storage_stats(conn: &Connection) -> Result<StorageStats> {
         (0, 0)
     };
     let usage_rows: i64 = conn.query_row("SELECT COUNT(*) FROM usage_history", [], |r| r.get(0))?;
+    let usage_daily_rows: i64 = conn.query_row("SELECT COUNT(*) FROM usage_daily", [], |r| r.get(0))?;
     Ok(StorageStats {
         db_file_bytes: db_file_size(conn),
         compressed_rows,
@@ -119,6 +122,7 @@ pub fn storage_stats(conn: &Connection) -> Result<StorageStats> {
         call_log_rows,
         call_log_detail_bytes,
         usage_rows,
+        usage_daily_rows,
     })
 }
 

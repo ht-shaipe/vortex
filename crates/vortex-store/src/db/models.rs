@@ -261,9 +261,51 @@ pub struct UsageEntry {
     pub timestamp: String,
 }
 
+/// 按天用量汇总行，对应 `usage_daily` 表。
+///
+/// 由每次 `record()` 增量累加，统计查询只读本表，不依赖 `usage_history`
+/// 明细是否已被清理。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDailyRow {
+    /// 本地日期 YYYY-MM-DD
+    pub date: String,
+    /// 提供方（NULL 归一为空字符串）
+    pub provider: String,
+    /// 模型（NULL 归一为空字符串）
+    pub model: String,
+    /// 连接 ID（NULL 归一为空字符串）
+    pub connection_id: String,
+    /// 请求数
+    pub requests: i64,
+    /// 错误数
+    pub errors: i64,
+    /// 估算用量请求数
+    pub estimated_count: i64,
+    /// 输入 Token 数
+    pub tokens_input: i64,
+    /// 输出 Token 数
+    pub tokens_output: i64,
+    /// 缓存读取 Token 数
+    pub tokens_cache_read: i64,
+    /// 缓存创建 Token 数
+    pub tokens_cache_creation: i64,
+    /// 推理 Token 数
+    pub tokens_reasoning: i64,
+    /// Prompt 压缩节省的 Token 数
+    pub saved_tokens: i64,
+    /// 费用
+    pub cost: f64,
+    /// 延迟总和（毫秒，仅含有 latency_ms 的请求）
+    pub latency_sum_ms: i64,
+    /// 延迟样本数
+    pub latency_count: i64,
+}
+
 /// 用量统计聚合结果。
 ///
-/// 对 `usage_history` 表按时间范围聚合后的统计概览，包含总量指标和按提供方/模型/日期的分维度统计。
+/// 对 `usage_daily` 表按日期范围聚合后的统计概览，包含总量指标和按提供方/模型/日期的分维度统计。
+/// 清理请求日志明细（`usage_history`）不会影响本结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UsageStats {
     /// 总请求数
