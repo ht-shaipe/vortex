@@ -29,6 +29,13 @@ use vortex_router::routing;
 pub const DEFAULT_LOG_FILTER: &str =
     "info,obscura=warn,obscura::console=off,actix_server=warn,actix_web=warn";
 
+/// JSON 请求体大小上限（32 MiB）。
+///
+/// actix-web `web::Json` 默认只接受 2 MiB；Codex 等客户端在长对话、工具输出或
+/// 附带图片（base64）时容易超出，导致网关直接返回 413 Payload Too Large。
+/// 统一放宽到 32 MiB，覆盖 `/v1/*` 代理端点与管理 API。
+pub const MAX_JSON_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 /// 应用全局状态。
 ///
 /// 该结构体在应用启动时创建一次，通过 `Arc` 在多个线程与 Tauri 命令之间共享。
@@ -264,6 +271,7 @@ pub fn start_api_server(
                     .wrap(cors)
                     .wrap(actix_mw::Logger::default())
                     .app_data(web::Data::new(state_clone.clone()))
+                    .app_data(web::JsonConfig::default().limit(MAX_JSON_BODY_BYTES))
                     .service(
                         web::scope("/v1")
                             .route("/chat/completions", web::post().to(api::v1::chat::chat_completions))
